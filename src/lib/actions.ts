@@ -658,12 +658,29 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
 
     console.log(`[Cifrador] URL final processada: ${finalUrl}`);
 
-    // Fetch cipher
+    // Fetch cipher com diagnóstico
     console.log(`[Cifrador] Baixando conteúdo da cifra...`);
-    const cifraRes = await fetchWithTimeout(finalUrl, { 
-      headers: { ...commonHeaders } 
-    });
-    if (!cifraRes.ok) throw new Error('Não foi possível acessar a página da cifra.');
+    const startTime = Date.now();
+    let cifraRes;
+    try {
+        cifraRes = await fetchWithTimeout(finalUrl, { 
+          headers: { ...commonHeaders } 
+        });
+        const duration = Date.now() - startTime;
+        const sanitizedUrl = finalUrl.split('?')[0];
+        const contentType = cifraRes.headers.get('content-type') || 'unknown';
+        console.log(`[Cifrador Diagnóstico] URL=${sanitizedUrl} | Status=${cifraRes.status} ${cifraRes.statusText} | Content-Type=${contentType} | Tempo=${duration}ms`);
+        
+        if (!cifraRes.ok) {
+            throw new Error('Não foi possível acessar a página da cifra.');
+        }
+    } catch (fetchErr: unknown) {
+        const duration = Date.now() - startTime;
+        const errName = fetchErr instanceof Error ? fetchErr.name : 'UnknownError';
+        const errMsg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+        console.log(`[Cifrador Diagnóstico Erro] URL=${finalUrl.split('?')[0]} | Tempo=${duration}ms | Exceção=${errName}: ${errMsg}`);
+        throw new Error('Não foi possível acessar a página da cifra.');
+    }
     const cifraHtml = await cifraRes.text();
     const $cifra = cheerio.load(cifraHtml);
     
