@@ -450,6 +450,7 @@ export type ProcessMusicQueryResult = {
 } | {
     success: false;
     error: string;
+    directUrl?: string;
 } | {
     success: true;
     detectOnly: true;
@@ -671,6 +672,13 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
         const contentType = cifraRes.headers.get('content-type') || 'unknown';
         console.log(`[Cifrador Diagnóstico] URL=${sanitizedUrl} | Status=${cifraRes.status} ${cifraRes.statusText} | Content-Type=${contentType} | Tempo=${duration}ms`);
         
+        if (cifraRes.status === 403) {
+            return {
+                success: false,
+                error: 'A fonte não autorizou a recuperação automática (403 Forbidden). Você pode acessar a cifra diretamente no CifraClub.',
+                directUrl: finalUrl
+            };
+        }
         if (!cifraRes.ok) {
             throw new Error('Não foi possível acessar a página da cifra.');
         }
@@ -1414,3 +1422,391 @@ export async function processBulkMusicQuery(
     songs,
   };
 }
+
+export async function processManualMusicQuery(
+  songNameInput: string,
+  artistNameInput: string,
+  rawCipherInput: string,
+  options?: MusicQueryOptions
+): Promise<ProcessMusicQueryResult> {
+  const detectOnly = options?.detectOnly || false;
+  let transposeByVal = options?.transposeBy || 0;
+
+  const opts = {
+      fontFamily: options?.fontFamily || 'Courier New',
+      transposeBy: transposeByVal,
+      pageSize: options?.pageSize || 'DESKTOP',
+      formats: options?.formats || ['docx', 'pdf'],
+      removeTabs: options?.removeTabs || false,
+      simplified: options?.simplified || false,
+      darkMode: options?.darkMode || false,
+      capoPosition: options?.capoPosition || 0,
+      enharmonicPreference: options?.enharmonicPreference || 'auto',
+      targetKey: options?.targetKey || '',
+      targetIsMinor: options?.targetIsMinor || false,
+      colors: {
+         title: (options?.colors?.title || '#2B6CB0').replace('#', ''),
+         lyrics: (options?.colors?.lyrics || '#000000').replace('#', ''),
+         chorus: (options?.colors?.chorus || '#E53E3E').replace('#', ''),
+         preChorus: (options?.colors?.preChorus || '#D69E2E').replace('#', ''),
+         bridge: (options?.colors?.bridge || '#805AD5').replace('#', ''),
+         chords: (options?.colors?.chords || '#000000').replace('#', ''),
+      }
+  };
+
+  if (opts.darkMode) {
+      opts.colors = {
+          title: ensureBrightness(opts.colors.title, '64B5F6'),
+          chords: ensureBrightness(opts.colors.chords, 'FFFFFF'),
+          lyrics: ensureBrightness(opts.colors.lyrics, 'E0E0E0'),
+          chorus: ensureBrightness(opts.colors.chorus, 'FF6B6B'),
+          preChorus: ensureBrightness(opts.colors.preChorus, 'FFD54F'),
+          bridge: ensureBrightness(opts.colors.bridge, 'CE93D8'),
+      };
+  }
+
+  try {
+    const songName = songNameInput.trim() || 'Música Manual';
+    const artistName = artistNameInput.trim() || 'Artista Desconhecido';
+    let rawCipher = rawCipherInput;
+
+    if (!rawCipher.trim()) {
+        return { success: false, error: 'Por favor, insira o texto da cifra.' };
+    }
+
+    if (opts.removeTabs) {
+        const lines = rawCipher.split('\n');
+        const cleanedLines = lines.map(line => {
+            let l = line;
+            l = l.replace(/\[\s*tab.*?\s*\]/gi, '');
+            l = l.replace(/\s+[A-G][b#]?(?:m|M|sus|add|maj|min|dim|aug)?\d*$/g, '');
+            return l;
+        });
+
+        rawCipher = cleanedLines.filter(line => {
+            const l = line.trim();
+            if (!l) return true;
+            const hyphenCount = (l.match(/-/g) || []).length;
+            const barCount = (l.match(/\|/g) || []).length;
+            if (barCount >= 1 && (hyphenCount > 3 || l.includes('|'))) return false;
+            if (isTabLine(l)) return false;
+            if (/^[v\^\>\s\d\.\~\/\|]+$/.test(l) && (l.includes('v') || l.includes('^')) && l.length > 1) return false;
+            if (/^Parte\s+\d+\s+de\s+\d+$/i.test(l)) return false;
+            if (/^Solo:?\s*$/i.test(l)) return false;
+            if (/^Dedilhado:?\s*$/i.test(l)) return false;
+            return true;
+        }).join('\n');
+        rawCipher = rawCipher.replace(/\n\s*\n\s*\n/g, '\n\n');
+    }
+
+    const rawLines = rawCipher.split('\n');
+    const pageWidthMM = opts.pageSize === 'MOBILE' ? 100 : 210;
+    const marginTopMM = 5;
+    const marginBottomMM = 10;
+    const marginLeftMM = 5;
+    const marginRightMM = 10;
+    const printableWidthMM = pageWidthMM - marginLeftMM - marginRightMM;
+    const printableWidthPt = printableWidthMM * MM_TO_PT;
+
+    const chordRoots: string[] = [];
+    const allChordTokens: string[] = [];
+    let firstChord = '';
+    let lastChord = '';
+    for (const line of rawLines) {
+        if (!isChordLine(line)) continue;
+        const tokens = line.split(/[\s\t]+/).filter(Boolean);
+        for (const t of tokens) {
+            const m = t.match(/^([A-G][#b]?)/);
+            if (m) {
+                chordRoots.push(m[1]);
+                allChordTokens.push(t);
+                if (!firstChord) firstChord = t;
+                lastChord = t;
+            }
+        }
+    }
+
+    const keyResult = detectKeyFromChordTokens(allChordTokens, firstChord, lastChord);
+    const shapeRoot = keyResult.root;
+    const shapeIsMinor = keyResult.isMinor;
+    const detectedConfidence = keyResult.confidence;
+    const shapeLabel = shapeRoot + (shapeIsMinor ? 'm' : '');
+    const keyCandidates = keyResult.candidates;
+
+    const originalCapo = 0;
+    const originalCapoAdjust = 0;
+    const shapeIdx = noteIndex(shapeRoot);
+    const realIdx = shapeIdx;
+    const detectedRoot = realIdx !== -1 ? resolveEnharmonic(realIdx, detectKeyPreference(chordRoots)) : shapeRoot;
+    const detectedIsMinor = shapeIsMinor;
+    const detectedLabel = detectedRoot + (detectedIsMinor ? 'm' : '');
+    const preferFlats = opts.enharmonicPreference === 'flat' ? true
+                      : opts.enharmonicPreference === 'sharp' ? false
+                      : detectKeyPreference(chordRoots);
+
+    const detectedDegrees = keyDegrees(detectedRoot, detectedIsMinor, preferFlats);
+
+    if (opts.targetKey) {
+        const targetIdx = noteIndex(opts.targetKey);
+        const detectedIdx = noteIndex(detectedRoot);
+        if (targetIdx !== -1 && detectedIdx !== -1) {
+            const autoTranspose = (targetIdx - detectedIdx + 12) % 12;
+            opts.transposeBy = autoTranspose;
+            transposeByVal = autoTranspose;
+        }
+    }
+
+    if (detectOnly) {
+        return {
+            success: true,
+            detectOnly: true,
+            detectedKey: detectedRoot,
+            detectedIsMinor,
+            detectedLabel,
+            confidence: detectedConfidence,
+            degrees: detectedDegrees,
+            candidates: keyCandidates,
+            filename: `${artistName} - ${songName}`,
+            previewText: rawLines.join('\n'),
+            originalCapo,
+            shapeKey: shapeRoot,
+            shapeIsMinor,
+            shapeLabel,
+        };
+    }
+
+    const effectiveSteps = opts.transposeBy - opts.capoPosition + originalCapoAdjust;
+
+    let maxLineLength = 0;
+    const processedLines = rawLines.map(line => {
+        const isChord = isChordLine(line);
+        const transposed = isChord ? transposeLinePreservingSpacing(line, effectiveSteps, preferFlats) : line;
+        if (transposed.length > maxLineLength) maxLineLength = transposed.length;
+        return { original: line, text: transposed, isChord };
+    });
+
+    const previewText = processedLines.map(pl => pl.text).join('\n');
+    const requiredFontSizePt = printableWidthPt / (Math.max(maxLineLength, 1) * CHART_WIDTH_RATIO);
+    const finalFontSizePt = Math.min(14, Math.max(6, requiredFontSizePt));
+    const finalFontSizeHalfPt = Math.floor(finalFontSizePt * 2);
+
+    let sectionColor = opts.colors.lyrics;
+    const structuredParagraphs: RunData[][] = [];
+
+    processedLines.forEach(lineObj => {
+      const trimmed = lineObj.original.trim();
+      const lower = trimmed.toLowerCase();
+      
+      if (lower.includes('[refrão]') || lower.includes('[refrao]') || lower.includes('[chorus]')) {
+         sectionColor = opts.colors.chorus; 
+      } else if (lower.includes('pré-refrão') || lower.includes('pre-refrão') || lower.includes('pre refrão') || lower.includes('pré refrão') || lower.includes('pre-chorus') || lower.includes('pré-chorus')) {
+         sectionColor = opts.colors.preChorus;
+      } else if (lower.includes('[ponte]') || lower.includes('[bridge]')) {
+         sectionColor = opts.colors.bridge;
+      } else if (lower.startsWith('[') && lower.endsWith(']')) {
+         if (lower.includes('parte') || lower.includes('verso') || lower.includes('solo') || lower.includes('intro')) {
+             sectionColor = opts.colors.lyrics; 
+         }
+      }
+
+      const blocks = lineObj.text.split(/(\[.*?\])/g);
+      const pRuns: RunData[] = [];
+
+      for (const block of blocks) {
+          if (!block) continue;
+          const isBracket = block.startsWith('[') && block.endsWith(']');
+          
+          let color = sectionColor;
+          let bold = false;
+          let highlight = false;
+
+          if (isBracket) {
+              bold = true;
+              highlight = true;
+              color = "000000";
+          } else if (lineObj.isChord) {
+              bold = true;
+              color = opts.colors.chords; 
+          }
+
+          pRuns.push({ text: block, color, bold, isHighlight: highlight, isChord: lineObj.isChord });
+      }
+
+      structuredParagraphs.push(pRuns);
+    });
+
+    let docxBase64 = null;
+    let pdfBase64 = null;
+
+    if (opts.formats.includes('docx')) {
+        const paragraphElements = structuredParagraphs.map(pRuns => {
+           if (pRuns.length === 0) return new Paragraph({ children: [] });
+           return new Paragraph({
+              children: pRuns.map(r => {
+                 return new TextRun({
+                    text: r.text,
+                    font: opts.fontFamily,
+                    size: finalFontSizeHalfPt,
+                    color: r.isHighlight ? "000000" : r.color,
+                    bold: r.bold,
+                    highlight: r.isHighlight ? HighlightColor.YELLOW : undefined
+                 });
+              })
+           });
+        });
+
+        const doc = new Document({
+          creator: 'Cifrador Pro',
+          sections: [{
+            properties: { 
+                page: {
+                    size: {
+                        width: convertMillimetersToTwip(pageWidthMM),
+                        height: convertMillimetersToTwip(opts.pageSize === 'MOBILE' ? 300 : 297)
+                    },
+                    margin: {
+                        top: convertMillimetersToTwip(marginTopMM),
+                        bottom: convertMillimetersToTwip(marginBottomMM),
+                        left: convertMillimetersToTwip(marginLeftMM),
+                        right: convertMillimetersToTwip(marginRightMM)
+                    }
+                },
+                ...(opts.darkMode ? { background: { color: "000000" } } : {})
+            },
+            children: [
+              new Paragraph({
+                children: [new TextRun({ text: songName, bold: true, size: 32, font: 'Arial', color: opts.colors.title })]
+              }),
+              new Paragraph({
+                 children: [new TextRun({ text: artistName, size: 24, font: 'Arial', color: opts.colors.title })]
+              }),
+              new Paragraph({ children: [] }), 
+              ...paragraphElements
+            ]
+          }]
+        });
+
+        const buffer = await Packer.toBuffer(doc);
+        docxBase64 = buffer.toString('base64');
+    }
+
+    if (opts.formats.includes('pdf')) {
+        function hexToRgbPdf(hexColor: string) {
+            let cleanHex = hexColor.replace('#', '');
+            if (cleanHex.length === 3) {
+                cleanHex = cleanHex.split('').map(c => c + c).join('');
+            }
+            const r = parseInt(cleanHex.substring(0, 2), 16) / 255;
+            const g = parseInt(cleanHex.substring(2, 4), 16) / 255;
+            const b = parseInt(cleanHex.substring(4, 6), 16) / 255;
+            return rgb(r, g, b);
+        }
+
+        const pdfDoc = await PDFDocument.create();
+        const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+        const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica);
+        const courier = await pdfDoc.embedFont(StandardFonts.Courier);
+        const courierBold = await pdfDoc.embedFont(StandardFonts.CourierBold);
+
+        const pWidth = opts.pageSize === 'MOBILE' ? 283.46 : 595.28;
+        const pHeight = opts.pageSize === 'MOBILE' ? 850.39 : 841.89;
+        
+        const mTop = marginTopMM * MM_TO_PT;
+        const mBot = marginBottomMM * MM_TO_PT;
+        const mLeft = marginLeftMM * MM_TO_PT;
+
+        let page = pdfDoc.addPage([pWidth, pHeight]);
+        if (opts.darkMode) {
+            page.drawRectangle({ x: 0, y: 0, width: pWidth, height: pHeight, color: rgb(0, 0, 0) });
+        }
+        let currentY = pHeight - mTop - 16;
+
+        page.drawText(songName, { x: mLeft, y: currentY, size: 16, font: helveticaBold, color: hexToRgbPdf(opts.colors.title) });
+        currentY -= 20;
+        page.drawText(artistName, { x: mLeft, y: currentY, size: 12, font: helvetica, color: hexToRgbPdf(opts.colors.title) });
+        currentY -= 30;
+
+        const lineHeight = finalFontSizePt * LINE_HEIGHT_RATIO;
+
+        structuredParagraphs.forEach(pRuns => {
+            if (currentY < mBot + lineHeight) {
+                page = pdfDoc.addPage([pWidth, pHeight]);
+                if (opts.darkMode) {
+                    page.drawRectangle({ x: 0, y: 0, width: pWidth, height: pHeight, color: rgb(0, 0, 0) });
+                }
+                currentY = pHeight - mTop - finalFontSizePt;
+            }
+
+            if (pRuns.length === 0) {
+               currentY -= lineHeight;
+               return;
+            }
+
+            let currentX = mLeft;
+            for (let i = 0; i < pRuns.length; i++) {
+               const r = pRuns[i];
+               const textFont = r.bold ? courierBold : courier;
+               const cleanText = r.text.replace(/\r/g, '')
+                                   .replace(/↓/g, 'v')
+                                   .replace(/↑/g, '^')
+                                   .replace(/[^\x00-\xFF]/g, ' ');
+               const textWidth = textFont.widthOfTextAtSize(cleanText, finalFontSizePt);
+               let textColor = hexToRgbPdf(r.color);
+
+               if (r.isHighlight) {
+                   page.drawRectangle({
+                       x: currentX,
+                       y: currentY - (finalFontSizePt * 0.2),
+                       width: textWidth,
+                       height: finalFontSizePt * 1.2,
+                       color: rgb(1, 1, 0)
+                   });
+                   textColor = rgb(0, 0, 0);
+               }
+               
+               page.drawText(cleanText, {
+                   x: currentX,
+                   y: currentY,
+                   size: finalFontSizePt,
+                   font: textFont,
+                   color: textColor
+               });
+
+               currentX += textWidth;
+            }
+            currentY -= lineHeight;
+        });
+
+        pdfBase64 = await pdfDoc.saveAsBase64();
+    }
+
+    const finalFilename = `${artistName} - ${songName}`;
+    return {
+      success: true,
+      data: docxBase64,
+      pdfData: pdfBase64,
+      filename: finalFilename,
+      previewText,
+      preferFlats,
+      detectedKey: detectedRoot,
+      detectedIsMinor,
+      detectedLabel,
+      confidence: detectedConfidence,
+      degrees: detectedDegrees,
+      candidates: keyCandidates,
+      originalCapo,
+      shapeKey: shapeRoot,
+      shapeIsMinor,
+      shapeLabel,
+      structuredParagraphs,
+      finalFontSizePt,
+      finalFontSizeHalfPt,
+      songName,
+      artistName,
+    };
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : 'Ocorreu um erro desconhecido.';
+    return { success: false, error: message };
+  }
+}
+

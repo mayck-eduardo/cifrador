@@ -3,7 +3,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Search, Link, Music, Download, FileText, Loader2, Settings, Plus, Minus, Smartphone, Monitor, Check, Scissors, AlertCircle, Moon, Sun, Eye, X, Clock, ArrowUp, ArrowDown, Trash2, List } from 'lucide-react';
-import { processMusicQuery, processBulkMusicQuery, MusicQueryOptions, BulkMusicQueryResult } from '@/lib/actions';
+import { processMusicQuery, processBulkMusicQuery, processManualMusicQuery, MusicQueryOptions, BulkMusicQueryResult } from '@/lib/actions';
 
 function Toggle({ enabled, onClick }: { enabled: boolean; onClick: () => void }) {
   return (
@@ -175,7 +175,13 @@ export default function Home() {
     } catch { /* storage full or unavailable */ }
   }, [history]);
 
-  const [bulkMode, setBulkMode] = useState(false);
+  const [mode, setMode] = useState<'individual' | 'bulk' | 'manual'>('individual');
+  const [manualSong, setManualSong] = useState('');
+  const [manualArtist, setManualArtist] = useState('');
+  const [manualText, setManualText] = useState('');
+  const [manualLoading, setManualLoading] = useState(false);
+  const [directUrl, setDirectUrl] = useState<string | null>(null);
+
   const [bulkInput, setBulkInput] = useState('');
   const [bulkSongs, setBulkSongs] = useState<Array<{ query: string; status: 'pending' | 'loading' | 'done' | 'error'; error?: string }>>([]);
   const [bulkLoading, setBulkLoading] = useState(false);
@@ -250,6 +256,7 @@ export default function Home() {
 
     setLoading(true);
     setError('');
+    setDirectUrl(null);
     setResult(null);
     setDetectedKey(null);
 
@@ -283,9 +290,55 @@ export default function Home() {
       setHistory(prev => [entry, ...prev]);
     } else if (!res.success) {
       setError(res.error || 'Não foi possível encontrar a cifra.');
+      if ('directUrl' in res && res.directUrl) {
+        setDirectUrl(res.directUrl);
+      }
     }
 
     setLoading(false);
+  };
+
+  const handleManualGenerate = async () => {
+    if (!manualText.trim()) return;
+
+    setManualLoading(true);
+    setError('');
+    setDirectUrl(null);
+    setResult(null);
+
+    const options: MusicQueryOptions = {
+      fontFamily,
+      pageSize,
+      transposeBy,
+      colors,
+      formats,
+      removeTabs,
+      simplified,
+      darkMode,
+      targetKey: targetKey || undefined,
+      targetIsMinor: targetKey ? detectedKey?.isMinor : undefined,
+    };
+
+    const res = await processManualMusicQuery(manualSong || 'Música Manual', manualArtist || 'Artista Desconhecido', manualText, options);
+
+    if (res.success && 'data' in res) {
+      const entry: HistoryEntry = {
+        id: Date.now(),
+        query: manualSong || 'Cifra Manual',
+        filename: res.filename || 'cifra',
+        data: res.data || null,
+        pdfData: res.pdfData || null,
+        previewText: res.previewText || '',
+        options,
+        detectedLabel: res.detectedLabel
+      };
+      setResult({ ...entry, detectedLabel: res.detectedLabel, confidence: res.confidence });
+      setHistory(prev => [entry, ...prev]);
+    } else if (!res.success) {
+      setError(res.error || 'Erro ao processar cifra manual.');
+    }
+
+    setManualLoading(false);
   };
 
   const downloadFile = (base64Data: string, filename: string, extension: string, mimeType: string) => {
@@ -367,6 +420,49 @@ export default function Home() {
     setDetecting(false);
   };
 
+  const handleManualDetectKey = async () => {
+    if (!manualText.trim()) return;
+    setDetecting(true);
+    setError('');
+    setDirectUrl(null);
+    setDetectedKey(null);
+    setTargetKey('');
+    const normalizeNote = (note: string) => {
+      const map: Record<string, string> = { 'Db': 'C#', 'Eb': 'D#', 'Gb': 'F#', 'Ab': 'G#' };
+      return map[note] || note;
+    };
+    try {
+      const res = await processManualMusicQuery(
+        manualSong || 'Música Manual',
+        manualArtist || 'Artista Desconhecido',
+        manualText,
+        { detectOnly: true }
+      );
+      if (res.success && 'detectedKey' in res) {
+        const root = normalizeNote(res.detectedKey);
+        const info = {
+          root,
+          isMinor: res.detectedIsMinor,
+          label: root + (res.detectedIsMinor ? 'm' : ''),
+          confidence: res.confidence,
+          degrees: res.degrees,
+          candidates: res.candidates,
+          originalCapo: res.originalCapo || 0,
+          shapeKey: normalizeNote(res.shapeKey || ''),
+          shapeIsMinor: res.shapeIsMinor,
+          shapeLabel: res.shapeLabel?.replace(/^[A-G][#b]?/, (m: string) => normalizeNote(m)),
+        };
+        setDetectedKey(info);
+        setTargetKey(root);
+      } else if (!res.success) {
+        setError(res.error || 'Não foi possível detectar o tom.');
+      }
+    } catch {
+      setError('Erro ao detectar tom.');
+    }
+    setDetecting(false);
+  };
+
   const handleTargetKeySelect = (key: string) => {
     setTargetKey(key);
     if (detectedKey) {
@@ -401,21 +497,28 @@ export default function Home() {
         <div className="flex gap-1 p-0.5 bg-white/5 rounded-lg mb-8">
           <button
             type="button"
-            onClick={() => { setBulkMode(false); setBulkResult(null); setBulkSongs([]); setBulkInput(''); }}
-            className={`flex-1 py-2 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${!bulkMode ? 'bg-white/10 text-white' : 'text-white/40 hover:text-white/60'}`}
+            onClick={() => { setMode('individual'); setResult(null); setError(''); setDirectUrl(null); setDetectedKey(null); setTargetKey(''); }}
+            className={`flex-1 py-2 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${mode === 'individual' ? 'bg-white/10 text-white' : 'text-white/40 hover:text-white/60'}`}
           >
             <Search className="w-3 h-3" /> Individual
           </button>
           <button
             type="button"
-            onClick={() => { setBulkMode(true); setResult(null); }}
-            className={`flex-1 py-2 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${bulkMode ? 'bg-white/10 text-white' : 'text-white/40 hover:text-white/60'}`}
+            onClick={() => { setMode('bulk'); setResult(null); setError(''); setDirectUrl(null); setDetectedKey(null); setTargetKey(''); setBulkResult(null); setBulkSongs([]); setBulkInput(''); }}
+            className={`flex-1 py-2 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${mode === 'bulk' ? 'bg-white/10 text-white' : 'text-white/40 hover:text-white/60'}`}
           >
             <List className="w-3 h-3" /> Massa
           </button>
+          <button
+            type="button"
+            onClick={() => { setMode('manual'); setResult(null); setError(''); setDirectUrl(null); setDetectedKey(null); setTargetKey(''); }}
+            className={`flex-1 py-2 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${mode === 'manual' ? 'bg-white/10 text-white' : 'text-white/40 hover:text-white/60'}`}
+          >
+            <FileText className="w-3 h-3" /> Colar Cifra
+          </button>
         </div>
 
-        {!bulkMode ? (
+        {mode === 'individual' ? (
         <form onSubmit={handleSubmit} className="space-y-3">
           <div className="relative">
             <Link className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-white/30" />
@@ -558,6 +661,188 @@ export default function Home() {
             )}
           </button>
         </form>
+        ) : mode === 'manual' ? (
+        <div className="space-y-3">
+          <div>
+            <label className="text-[10px] text-white/25 uppercase tracking-wider mb-1 block">Nome da Música</label>
+            <input
+              type="text"
+              value={manualSong}
+              onChange={(e) => setManualSong(e.target.value)}
+              placeholder="Ex: Lugar Secreto"
+              className="w-full bg-white/5 border border-white/10 text-white rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:border-white/30 transition-colors placeholder:text-white/25"
+              disabled={manualLoading}
+            />
+          </div>
+          <div>
+            <label className="text-[10px] text-white/25 uppercase tracking-wider mb-1 block">Artista</label>
+            <input
+              type="text"
+              value={manualArtist}
+              onChange={(e) => setManualArtist(e.target.value)}
+              placeholder="Ex: Gabriela Rocha"
+              className="w-full bg-white/5 border border-white/10 text-white rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:border-white/30 transition-colors placeholder:text-white/25"
+              disabled={manualLoading}
+            />
+          </div>
+          <div>
+            <label className="text-[10px] text-white/25 uppercase tracking-wider mb-1 block">Texto da Cifra (com acordes)</label>
+            <textarea
+              value={manualText}
+              onChange={(e) => setManualText(e.target.value)}
+              placeholder="Cole o texto da cifra aqui&#10;Ex:&#10;[Intro] C G Am F&#10;&#10;[Verse 1]&#10;C         G&#10;Lugar secreto..."
+              rows={10}
+              className="w-full bg-white/5 border border-white/10 text-white rounded-lg p-3 text-xs focus:outline-none focus:border-white/30 transition-colors placeholder:text-white/25 resize-none font-mono leading-relaxed"
+              disabled={manualLoading}
+            />
+          </div>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={handleManualDetectKey}
+              disabled={detecting || !manualText.trim() || manualLoading}
+              className="flex-1 py-2.5 bg-white/5 border border-white/10 rounded-lg text-sm text-white/60 hover:text-white hover:border-white/20 flex items-center justify-center gap-2 transition-all disabled:opacity-30 disabled:cursor-not-allowed"
+            >
+              {detecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Music className="w-3.5 h-3.5" />}
+              {detecting ? 'Analisando...' : 'Detectar Tom'}
+            </button>
+            <div className="flex items-center gap-1.5 px-2 bg-white/5 border border-white/10 rounded-lg">
+              <button
+                type="button"
+                onClick={() => { setTargetKey(''); setTransposeBy(p => Math.max(-12, p - 1)); }}
+                disabled={manualLoading}
+                className="w-7 h-7 rounded bg-white/5 flex items-center justify-center text-white/40 hover:text-white hover:bg-white/10 transition-colors"
+                title="Diminuir semitom"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <span className="text-xs font-mono text-white/50 min-w-[46px] text-center">
+                {transposeBy > 0 ? '+' : ''}{transposeBy} st
+              </span>
+              <button
+                type="button"
+                onClick={() => { setTargetKey(''); setTransposeBy(p => Math.min(12, p + 1)); }}
+                disabled={manualLoading}
+                className="w-7 h-7 rounded bg-white/5 flex items-center justify-center text-white/40 hover:text-white hover:bg-white/10 transition-colors"
+                title="Aumentar semitom"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <AnimatePresence>
+            {detectedKey && (
+              <motion.div
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: 'auto' }}
+                exit={{ opacity: 0, height: 0 }}
+                className="overflow-hidden"
+              >
+                <div className="border border-white/10 rounded-lg p-4 space-y-4">
+                  <div className="flex items-baseline gap-3">
+                    <span className="text-2xl font-bold">{detectedKey.label}</span>
+                    <span className="text-xs text-white/30">
+                      {detectedKey.isMinor ? 'menor' : 'maior'} &middot; {Math.round(detectedKey.confidence * 100)}%
+                    </span>
+                  </div>
+
+                  {detectedKey.degrees && (
+                    <div className="flex flex-wrap gap-1">
+                      {detectedKey.degrees.map((d, i) => (
+                        <span key={i} className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-white/40 font-mono">
+                          {d}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div>
+                    <p className="text-[10px] text-white/25 uppercase tracking-wider mb-2">Transpor para</p>
+                    <div className="flex flex-wrap gap-1">
+                      {majorKeys.map(k => {
+                        const isSelected = targetKey === k && !detectedKey?.isMinor;
+                        const isDetected = detectedKey?.root === k && !detectedKey?.isMinor;
+                        return (
+                          <button
+                            key={k}
+                            type="button"
+                            onClick={() => handleTargetKeySelect(k)}
+                            className={`px-2 py-1 rounded text-xs font-medium transition-colors ${isSelected ? 'bg-white text-[#0a0a0a]' : isDetected ? 'bg-white/15 text-white' : 'bg-white/5 text-white/40 hover:text-white/70'}`}
+                          >
+                            {k}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="flex flex-wrap gap-1 mt-1">
+                      {minorKeys.map(k => {
+                        const root = k.replace('m', '');
+                        const isSelected = targetKey === root && !!detectedKey?.isMinor;
+                        const isDetected = detectedKey?.root === root && !!detectedKey?.isMinor;
+                        return (
+                          <button
+                            key={k}
+                            type="button"
+                            onClick={() => handleTargetKeySelect(root)}
+                            className={`px-2 py-1 rounded text-xs font-medium transition-colors ${isSelected ? 'bg-white text-[#0a0a0a]' : isDetected ? 'bg-white/15 text-white' : 'bg-white/5 text-white/40 hover:text-white/70'}`}
+                          >
+                            {k}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => { setTargetKey(''); setTransposeBy(p => Math.max(-12, p - 1)); }}
+                      className="w-8 h-8 rounded bg-white/5 flex items-center justify-center text-white/40 hover:text-white hover:bg-white/10 transition-colors"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                    </button>
+                    <div className="flex-1 text-center text-xs font-mono text-white/40">
+                      {targetKey && <span className="text-white/60">{targetKey}{detectedKey.isMinor ? 'm' : ''} &middot; </span>}
+                      {transposeBy > 0 ? '+' : ''}{transposeBy} st
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => { setTargetKey(''); setTransposeBy(p => Math.min(12, p + 1)); }}
+                      className="w-8 h-8 rounded bg-white/5 flex items-center justify-center text-white/40 hover:text-white hover:bg-white/10 transition-colors"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                    {targetKey && (
+                      <button type="button" onClick={clearTargetKey} className="text-[10px] text-white/25 hover:text-white/50 transition-colors">
+                        Limpar
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          <button
+            type="button"
+            onClick={handleManualGenerate}
+            disabled={!manualText.trim() || manualLoading}
+            className="w-full bg-white text-[#0a0a0a] rounded-lg py-3 text-sm font-medium flex items-center justify-center gap-2 transition-opacity disabled:opacity-30 disabled:cursor-not-allowed hover:opacity-90"
+          >
+            {manualLoading ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Processando Cifra...</span>
+              </>
+            ) : (
+              <>
+                <FileText className="w-4 h-4" />
+                <span>Processar e Exportar Cifra</span>
+              </>
+            )}
+          </button>
+        </div>
         ) : (
         <div className="space-y-3">
           <textarea
@@ -764,10 +1049,24 @@ export default function Home() {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              className="mt-6 px-3 py-2.5 rounded-lg border border-white/10 bg-white/5 text-xs text-white/50 flex items-center gap-2"
+              className="mt-6 px-4 py-3 rounded-lg border border-white/10 bg-white/5 text-xs text-white/70 space-y-2.5"
             >
-              <AlertCircle className="w-3.5 h-3.5 shrink-0 text-white/30" />
-              {error}
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-amber-400" />
+                <span>{error}</span>
+              </div>
+              {directUrl && (
+                <div>
+                  <a
+                    href={directUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-white text-[#0a0a0a] text-xs font-medium hover:opacity-90 transition-opacity"
+                  >
+                    Abrir Cifra no CifraClub &rarr;
+                  </a>
+                </div>
+              )}
             </motion.div>
           )}
 
@@ -821,7 +1120,7 @@ export default function Home() {
           )}
         </AnimatePresence>
 
-        {bulkMode && bulkResult && bulkResult.success && (
+        {mode === 'bulk' && bulkResult && bulkResult.success && (
           <div className="mt-8 border-t border-white/5 pt-6 space-y-4">
             <div className="flex items-center gap-3">
               <div className="w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center">
