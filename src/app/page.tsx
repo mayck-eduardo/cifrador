@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Search, Link, Music, Download, FileText, Loader2, Settings, Plus, Minus, Smartphone, Monitor, Check, Scissors, AlertCircle, Moon, Sun, Eye, X, Clock, ArrowUp, ArrowDown, Trash2, List } from 'lucide-react';
 import { processMusicQuery, processBulkMusicQuery, processManualMusicQuery, MusicQueryOptions, BulkMusicQueryResult } from '@/lib/actions';
@@ -127,7 +127,21 @@ export default function Home() {
   const [result, setResult] = useState<{ filename: string, data: string | null, pdfData: string | null, previewText: string, detectedLabel?: string, confidence?: number } | null>(null);
   const [showPreview, setShowPreview] = useState(false);
   const [detecting, setDetecting] = useState(false);
-  const [detectedKey, setDetectedKey] = useState<{ root: string; isMinor: boolean; label: string; confidence: number; degrees?: string[]; candidates?: { root: string; isMinor: boolean; score: number }[]; originalCapo?: number; shapeKey?: string; shapeIsMinor?: boolean; shapeLabel?: string } | null>(null);
+  type DetectedKeyState = {
+    root: string;
+    isMinor: boolean;
+    label: string;
+    confidence: number;
+    isAmbiguous?: boolean;
+    degrees?: string[];
+    candidates?: { root: string; isMinor: boolean; score: number }[];
+    originalCapo?: number;
+    shapeKey?: string;
+    shapeIsMinor?: boolean;
+    shapeLabel?: string;
+  };
+  const [detectedKey, setDetectedKey] = useState<DetectedKeyState | null>(null);
+  const [sourceKeyOverride, setSourceKeyOverride] = useState<{ root: string; isMinor: boolean } | null>(null);
   const [targetKey, setTargetKey] = useState('');
 
   const [showOptions, setShowOptions] = useState(false);
@@ -181,11 +195,13 @@ export default function Home() {
   const [manualText, setManualText] = useState('');
   const [manualLoading, setManualLoading] = useState(false);
   const [directUrl, setDirectUrl] = useState<string | null>(null);
+  const [manualFallbackMeta, setManualFallbackMeta] = useState<{ songName?: string; artistName?: string } | null>(null);
 
   const [bulkInput, setBulkInput] = useState('');
   const [bulkSongs, setBulkSongs] = useState<Array<{ query: string; status: 'pending' | 'loading' | 'done' | 'error'; error?: string }>>([]);
   const [bulkLoading, setBulkLoading] = useState(false);
   const [bulkResult, setBulkResult] = useState<BulkMusicQueryResult | null>(null);
+  const bulkRequestIdRef = useRef(0);
 
   const parseBulkInput = () => {
     const lines = bulkInput.split('\n').map(l => l.trim()).filter(Boolean);
@@ -208,9 +224,10 @@ export default function Home() {
 
   const handleBulkGenerate = async () => {
     if (bulkSongs.length === 0) return;
+    const reqId = ++bulkRequestIdRef.current;
     setBulkLoading(true);
     setBulkResult(null);
-    setBulkSongs(prev => prev.map(s => ({ ...s, status: 'loading' as const })));
+    setBulkSongs(prev => prev.map(s => ({ ...s, status: 'loading' as const, error: undefined })));
 
     const options: MusicQueryOptions = {
       fontFamily,
@@ -226,6 +243,8 @@ export default function Home() {
     const queries = bulkSongs.map(s => s.query);
     const res = await processBulkMusicQuery(queries, options);
 
+    if (bulkRequestIdRef.current !== reqId) return;
+
     if (res.success) {
       setBulkResult(res);
       setBulkSongs(prev => prev.map((s, i) => {
@@ -238,6 +257,12 @@ export default function Home() {
     }
 
     setBulkLoading(false);
+  };
+
+  const handleCancelBulk = () => {
+    bulkRequestIdRef.current++;
+    setBulkLoading(false);
+    setBulkSongs(prev => prev.map(s => s.status === 'loading' ? { ...s, status: 'pending' as const } : s));
   };
 
   const toggleFormat = (f: string) => {
@@ -257,9 +282,10 @@ export default function Home() {
     setLoading(true);
     setError('');
     setDirectUrl(null);
+    setManualFallbackMeta(null);
     setResult(null);
-    setDetectedKey(null);
 
+    const activeSource = sourceKeyOverride || (detectedKey ? { root: detectedKey.root, isMinor: detectedKey.isMinor } : null);
     const options: MusicQueryOptions = {
       fontFamily,
       pageSize,
@@ -270,7 +296,9 @@ export default function Home() {
       simplified,
       darkMode,
       targetKey: targetKey || undefined,
-      targetIsMinor: targetKey ? detectedKey?.isMinor : undefined
+      targetIsMinor: targetKey && activeSource ? activeSource.isMinor : undefined,
+      sourceKey: activeSource?.root,
+      sourceIsMinor: activeSource?.isMinor,
     };
 
     const res = await processMusicQuery(query, options);
@@ -292,6 +320,10 @@ export default function Home() {
       setError(res.error || 'Não foi possível encontrar a cifra.');
       if ('directUrl' in res && res.directUrl) {
         setDirectUrl(res.directUrl);
+        setManualFallbackMeta({
+          songName: res.songName,
+          artistName: res.artistName,
+        });
       }
     }
 
@@ -304,8 +336,10 @@ export default function Home() {
     setManualLoading(true);
     setError('');
     setDirectUrl(null);
+    setManualFallbackMeta(null);
     setResult(null);
 
+    const activeSource = sourceKeyOverride || (detectedKey ? { root: detectedKey.root, isMinor: detectedKey.isMinor } : null);
     const options: MusicQueryOptions = {
       fontFamily,
       pageSize,
@@ -316,7 +350,9 @@ export default function Home() {
       simplified,
       darkMode,
       targetKey: targetKey || undefined,
-      targetIsMinor: targetKey ? detectedKey?.isMinor : undefined,
+      targetIsMinor: targetKey && activeSource ? activeSource.isMinor : undefined,
+      sourceKey: activeSource?.root,
+      sourceIsMinor: activeSource?.isMinor,
     };
 
     const res = await processManualMusicQuery(manualSong || 'Música Manual', manualArtist || 'Artista Desconhecido', manualText, options);
@@ -339,6 +375,24 @@ export default function Home() {
     }
 
     setManualLoading(false);
+  };
+
+  const handleSwitchToManualFallback = () => {
+    setMode('manual');
+    if (manualFallbackMeta?.songName) {
+      setManualSong(manualFallbackMeta.songName);
+    } else if (!manualSong && query.trim() && !/^https?:\/\//i.test(query.trim())) {
+      setManualSong(query.trim());
+    }
+    if (manualFallbackMeta?.artistName) {
+      setManualArtist(manualFallbackMeta.artistName);
+    }
+    setError('');
+    setDirectUrl(null);
+    setManualFallbackMeta(null);
+    setDetectedKey(null);
+    setSourceKeyOverride(null);
+    setTargetKey('');
   };
 
   const downloadFile = (base64Data: string, filename: string, extension: string, mimeType: string) => {
@@ -382,37 +436,93 @@ export default function Home() {
 
   const majorKeys = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
   const minorKeys = ['Cm', 'C#m', 'Dm', 'D#m', 'Em', 'Fm', 'F#m', 'Gm', 'G#m', 'Am', 'Bbm', 'Bm'];
+  const SHARP_CHROMATIC = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+  const FLAT_CHROMATIC = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B'];
+  const FLAT_KEY_INDICES = new Set([5, 10, 3, 8, 1, 6]);
+
+  const getChromaticIndex = (note: string) => {
+    const clean = note.replace(/m$/, '');
+    const sharpIdx = SHARP_CHROMATIC.indexOf(clean);
+    if (sharpIdx !== -1) return sharpIdx;
+    return FLAT_CHROMATIC.indexOf(clean);
+  };
+
+  const buildDegreesForKey = (root: string, isMinor: boolean) => {
+    const idx = getChromaticIndex(root);
+    if (idx === -1) return [];
+    const degLabels = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
+    const useFlat = root.includes('b') || FLAT_KEY_INDICES.has(isMinor ? (idx + 3) % 12 : idx);
+    const scaleNotes = useFlat ? FLAT_CHROMATIC : SHARP_CHROMATIC;
+    if (isMinor) {
+      return [0, 2, 3, 5, 7, 8, 10].map((iv, d) => {
+        const n = scaleNotes[(idx + iv) % 12];
+        if (d === 0 || d === 3 || d === 4) return `${n}m (${degLabels[d].toLowerCase()})`;
+        if (d === 1) return `${n}° (ii°)`;
+        return `${n} (${degLabels[d]})`;
+      });
+    }
+    return [0, 2, 4, 5, 7, 9, 11].map((iv, d) => {
+      const n = scaleNotes[(idx + iv) % 12];
+      if (d === 1 || d === 2 || d === 5) return `${n}m (${degLabels[d].toLowerCase()})`;
+      if (d === 6) return `${n}° (vii°)`;
+      return `${n} (${degLabels[d]})`;
+    });
+  };
+
+  const handleSelectCandidate = (candRoot: string, candIsMinor: boolean) => {
+    setDetectedKey(prev => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        root: candRoot,
+        isMinor: candIsMinor,
+        label: candRoot + (candIsMinor ? 'm' : ''),
+        isAmbiguous: false,
+        degrees: buildDegreesForKey(candRoot, candIsMinor),
+      };
+    });
+    setSourceKeyOverride({ root: candRoot, isMinor: candIsMinor });
+    setTargetKey('');
+    setTransposeBy(0);
+  };
 
   const handleDetectKey = async () => {
     if (!query.trim()) return;
     setDetecting(true);
     setError('');
+    setDirectUrl(null);
+    setManualFallbackMeta(null);
     setDetectedKey(null);
+    setSourceKeyOverride(null);
     setTargetKey('');
-    const normalizeNote = (note: string) => {
-      const map: Record<string, string> = { 'Db': 'C#', 'Eb': 'D#', 'Gb': 'F#', 'Ab': 'G#' };
-      return map[note] || note;
-    };
+    setTransposeBy(0);
     try {
       const res = await processMusicQuery(query, { detectOnly: true });
       if (res.success && 'detectedKey' in res) {
-        const root = normalizeNote(res.detectedKey);
-        const info = {
-          root,
+        const info: DetectedKeyState = {
+          root: res.detectedKey,
           isMinor: res.detectedIsMinor,
-          label: root + (res.detectedIsMinor ? 'm' : ''),
+          label: res.detectedLabel,
           confidence: res.confidence,
+          isAmbiguous: res.isAmbiguous,
           degrees: res.degrees,
           candidates: res.candidates,
           originalCapo: res.originalCapo || 0,
-          shapeKey: normalizeNote(res.shapeKey || ''),
+          shapeKey: res.shapeKey,
           shapeIsMinor: res.shapeIsMinor,
-          shapeLabel: res.shapeLabel?.replace(/^[A-G][#b]?/, (m: string) => normalizeNote(m)),
+          shapeLabel: res.shapeLabel,
         };
         setDetectedKey(info);
-        setTargetKey(root);
+        setTargetKey(res.isAmbiguous ? '' : res.detectedKey);
       } else if (!res.success) {
         setError(res.error || 'Não foi possível detectar o tom.');
+        if ('directUrl' in res && res.directUrl) {
+          setDirectUrl(res.directUrl);
+          setManualFallbackMeta({
+            songName: res.songName,
+            artistName: res.artistName,
+          });
+        }
       }
     } catch {
       setError('Erro ao detectar tom.');
@@ -425,12 +535,11 @@ export default function Home() {
     setDetecting(true);
     setError('');
     setDirectUrl(null);
+    setManualFallbackMeta(null);
     setDetectedKey(null);
+    setSourceKeyOverride(null);
     setTargetKey('');
-    const normalizeNote = (note: string) => {
-      const map: Record<string, string> = { 'Db': 'C#', 'Eb': 'D#', 'Gb': 'F#', 'Ab': 'G#' };
-      return map[note] || note;
-    };
+    setTransposeBy(0);
     try {
       const res = await processManualMusicQuery(
         manualSong || 'Música Manual',
@@ -439,21 +548,21 @@ export default function Home() {
         { detectOnly: true }
       );
       if (res.success && 'detectedKey' in res) {
-        const root = normalizeNote(res.detectedKey);
-        const info = {
-          root,
+        const info: DetectedKeyState = {
+          root: res.detectedKey,
           isMinor: res.detectedIsMinor,
-          label: root + (res.detectedIsMinor ? 'm' : ''),
+          label: res.detectedLabel,
           confidence: res.confidence,
+          isAmbiguous: res.isAmbiguous,
           degrees: res.degrees,
           candidates: res.candidates,
           originalCapo: res.originalCapo || 0,
-          shapeKey: normalizeNote(res.shapeKey || ''),
+          shapeKey: res.shapeKey,
           shapeIsMinor: res.shapeIsMinor,
-          shapeLabel: res.shapeLabel?.replace(/^[A-G][#b]?/, (m: string) => normalizeNote(m)),
+          shapeLabel: res.shapeLabel,
         };
         setDetectedKey(info);
-        setTargetKey(root);
+        setTargetKey(res.isAmbiguous ? '' : res.detectedKey);
       } else if (!res.success) {
         setError(res.error || 'Não foi possível detectar o tom.');
       }
@@ -466,14 +575,8 @@ export default function Home() {
   const handleTargetKeySelect = (key: string) => {
     setTargetKey(key);
     if (detectedKey) {
-      const notes = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'] as const;
-      const keyIndex = (n: string) => {
-        let idx = notes.indexOf(n as typeof notes[number]);
-        if (idx === -1) idx = notes.indexOf(n.replace('m', '') as typeof notes[number]);
-        return idx;
-      };
-      const noteIdx = keyIndex(key);
-      const detectedIdx = keyIndex(detectedKey.root);
+      const noteIdx = getChromaticIndex(key);
+      const detectedIdx = getChromaticIndex(detectedKey.root);
       if (noteIdx !== -1 && detectedIdx !== -1) {
         setTransposeBy((noteIdx - detectedIdx + 12) % 12);
       }
@@ -497,21 +600,21 @@ export default function Home() {
         <div className="flex gap-1 p-0.5 bg-white/5 rounded-lg mb-8">
           <button
             type="button"
-            onClick={() => { setMode('individual'); setResult(null); setError(''); setDirectUrl(null); setDetectedKey(null); setTargetKey(''); }}
+            onClick={() => { setMode('individual'); setResult(null); setError(''); setDirectUrl(null); setManualFallbackMeta(null); setDetectedKey(null); setSourceKeyOverride(null); setTargetKey(''); }}
             className={`flex-1 py-2 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${mode === 'individual' ? 'bg-white/10 text-white' : 'text-white/40 hover:text-white/60'}`}
           >
             <Search className="w-3 h-3" /> Individual
           </button>
           <button
             type="button"
-            onClick={() => { setMode('bulk'); setResult(null); setError(''); setDirectUrl(null); setDetectedKey(null); setTargetKey(''); setBulkResult(null); setBulkSongs([]); setBulkInput(''); }}
+            onClick={() => { setMode('bulk'); setResult(null); setError(''); setDirectUrl(null); setManualFallbackMeta(null); setDetectedKey(null); setSourceKeyOverride(null); setTargetKey(''); setBulkResult(null); setBulkSongs([]); setBulkInput(''); }}
             className={`flex-1 py-2 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${mode === 'bulk' ? 'bg-white/10 text-white' : 'text-white/40 hover:text-white/60'}`}
           >
             <List className="w-3 h-3" /> Massa
           </button>
           <button
             type="button"
-            onClick={() => { setMode('manual'); setResult(null); setError(''); setDirectUrl(null); setDetectedKey(null); setTargetKey(''); }}
+            onClick={() => { setMode('manual'); setResult(null); setError(''); setDirectUrl(null); setManualFallbackMeta(null); setDetectedKey(null); setSourceKeyOverride(null); setTargetKey(''); }}
             className={`flex-1 py-2 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${mode === 'manual' ? 'bg-white/10 text-white' : 'text-white/40 hover:text-white/60'}`}
           >
             <FileText className="w-3 h-3" /> Colar Cifra
@@ -553,12 +656,41 @@ export default function Home() {
                 className="overflow-hidden"
               >
                 <div className="border border-white/10 rounded-lg p-4 space-y-4">
-                  <div className="flex items-baseline gap-3">
-                    <span className="text-2xl font-bold">{detectedKey.label}</span>
-                    <span className="text-xs text-white/30">
-                      {detectedKey.isMinor ? 'menor' : 'maior'} &middot; {Math.round(detectedKey.confidence * 100)}%
-                    </span>
+                  <div className="flex items-baseline justify-between gap-3">
+                    <div className="flex items-baseline gap-3">
+                      <span className="text-2xl font-bold">{detectedKey.label}</span>
+                      <span className="text-xs text-white/40">
+                        Tom provável ({detectedKey.isMinor ? 'menor' : 'maior'}) &middot; {Math.round(detectedKey.confidence * 100)}%
+                      </span>
+                    </div>
                   </div>
+
+                  {detectedKey.candidates && detectedKey.candidates.length >= 2 && (
+                    <div className="space-y-1.5">
+                      {detectedKey.isAmbiguous && (
+                        <p className="text-[11px] text-amber-300/90 leading-relaxed">
+                          Tom ambíguo entre {detectedKey.candidates[0].root}{detectedKey.candidates[0].isMinor ? 'm' : ''} e {detectedKey.candidates[1].root}{detectedKey.candidates[1].isMinor ? 'm' : ''}. Confirme ou corrija o tom antes de transpor.
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[10px] text-white/30 uppercase tracking-wider">Corrigir tom:</span>
+                        {detectedKey.candidates.slice(0, 2).map((cand, idx) => {
+                          const candLabel = cand.root + (cand.isMinor ? 'm' : '');
+                          const isCurrent = getChromaticIndex(cand.root) === getChromaticIndex(detectedKey.root) && cand.isMinor === detectedKey.isMinor;
+                          return (
+                            <button
+                              key={`${candLabel}-${idx}`}
+                              type="button"
+                              onClick={() => handleSelectCandidate(cand.root, cand.isMinor)}
+                              className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${isCurrent ? 'bg-white/20 text-white' : 'bg-white/5 text-white/50 hover:text-white'}`}
+                            >
+                              {idx === 1 ? `2º candidato: ${candLabel}` : candLabel}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {(detectedKey?.originalCapo ?? 0) > 0 && (
                     <p className="text-xs text-white/40 leading-relaxed">
@@ -577,40 +709,45 @@ export default function Home() {
                   )}
 
                   <div>
-                    <p className="text-[10px] text-white/25 uppercase tracking-wider mb-2">Transpor para</p>
-                    <div className="flex flex-wrap gap-1">
-                      {majorKeys.map(k => {
-                        const isSelected = targetKey === k && !detectedKey?.isMinor;
-                        const isDetected = detectedKey?.root === k && !detectedKey?.isMinor;
-                        return (
-                          <button
-                            key={k}
-                            type="button"
-                            onClick={() => handleTargetKeySelect(k)}
-                            className={`px-2 py-1 rounded text-xs font-medium transition-colors ${isSelected ? 'bg-white text-[#0a0a0a]' : isDetected ? 'bg-white/15 text-white' : 'bg-white/5 text-white/40 hover:text-white/70'}`}
-                          >
-                            {k}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <div className="flex flex-wrap gap-1 mt-1">
-                      {minorKeys.map(k => {
-                        const root = k.replace('m', '');
-                        const isSelected = targetKey === root && !!detectedKey?.isMinor;
-                        const isDetected = detectedKey?.root === root && !!detectedKey?.isMinor;
-                        return (
-                          <button
-                            key={k}
-                            type="button"
-                            onClick={() => handleTargetKeySelect(root)}
-                            className={`px-2 py-1 rounded text-xs font-medium transition-colors ${isSelected ? 'bg-white text-[#0a0a0a]' : isDetected ? 'bg-white/15 text-white' : 'bg-white/5 text-white/40 hover:text-white/70'}`}
-                          >
-                            {k}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <p className="text-[10px] text-white/25 uppercase tracking-wider mb-2">
+                      Transpor para ({detectedKey.isMinor ? 'modo menor preservado' : 'modo maior preservado'})
+                    </p>
+                    {!detectedKey.isMinor ? (
+                      <div className="flex flex-wrap gap-1">
+                        {majorKeys.map(k => {
+                          const isSelected = targetKey !== '' && getChromaticIndex(targetKey) === getChromaticIndex(k);
+                          const isDetected = getChromaticIndex(detectedKey.root) === getChromaticIndex(k);
+                          return (
+                            <button
+                              key={k}
+                              type="button"
+                              onClick={() => handleTargetKeySelect(k)}
+                              className={`px-2 py-1 rounded text-xs font-medium transition-colors ${isSelected ? 'bg-white text-[#0a0a0a]' : isDetected ? 'bg-white/15 text-white' : 'bg-white/5 text-white/40 hover:text-white/70'}`}
+                            >
+                              {k}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1">
+                        {minorKeys.map(k => {
+                          const root = k.replace('m', '');
+                          const isSelected = targetKey !== '' && getChromaticIndex(targetKey) === getChromaticIndex(root);
+                          const isDetected = getChromaticIndex(detectedKey.root) === getChromaticIndex(root);
+                          return (
+                            <button
+                              key={k}
+                              type="button"
+                              onClick={() => handleTargetKeySelect(root)}
+                              className={`px-2 py-1 rounded text-xs font-medium transition-colors ${isSelected ? 'bg-white text-[#0a0a0a]' : isDetected ? 'bg-white/15 text-white' : 'bg-white/5 text-white/40 hover:text-white/70'}`}
+                            >
+                              {k}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2">
@@ -742,10 +879,37 @@ export default function Home() {
                 <div className="border border-white/10 rounded-lg p-4 space-y-4">
                   <div className="flex items-baseline gap-3">
                     <span className="text-2xl font-bold">{detectedKey.label}</span>
-                    <span className="text-xs text-white/30">
-                      {detectedKey.isMinor ? 'menor' : 'maior'} &middot; {Math.round(detectedKey.confidence * 100)}%
+                    <span className="text-xs text-white/40">
+                      Tom provável ({detectedKey.isMinor ? 'menor' : 'maior'}) &middot; {Math.round(detectedKey.confidence * 100)}%
                     </span>
                   </div>
+
+                  {detectedKey.candidates && detectedKey.candidates.length >= 2 && (
+                    <div className="space-y-1.5">
+                      {detectedKey.isAmbiguous && (
+                        <p className="text-[11px] text-amber-300/90 leading-relaxed">
+                          Tom ambíguo entre {detectedKey.candidates[0].root}{detectedKey.candidates[0].isMinor ? 'm' : ''} e {detectedKey.candidates[1].root}{detectedKey.candidates[1].isMinor ? 'm' : ''}. Confirme ou corrija o tom antes de transpor.
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[10px] text-white/30 uppercase tracking-wider">Corrigir tom:</span>
+                        {detectedKey.candidates.slice(0, 2).map((cand, idx) => {
+                          const candLabel = cand.root + (cand.isMinor ? 'm' : '');
+                          const isCurrent = getChromaticIndex(cand.root) === getChromaticIndex(detectedKey.root) && cand.isMinor === detectedKey.isMinor;
+                          return (
+                            <button
+                              key={`${candLabel}-${idx}`}
+                              type="button"
+                              onClick={() => handleSelectCandidate(cand.root, cand.isMinor)}
+                              className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${isCurrent ? 'bg-white/20 text-white' : 'bg-white/5 text-white/50 hover:text-white'}`}
+                            >
+                              {idx === 1 ? `2º candidato: ${candLabel}` : candLabel}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {detectedKey.degrees && (
                     <div className="flex flex-wrap gap-1">
@@ -758,40 +922,45 @@ export default function Home() {
                   )}
 
                   <div>
-                    <p className="text-[10px] text-white/25 uppercase tracking-wider mb-2">Transpor para</p>
-                    <div className="flex flex-wrap gap-1">
-                      {majorKeys.map(k => {
-                        const isSelected = targetKey === k && !detectedKey?.isMinor;
-                        const isDetected = detectedKey?.root === k && !detectedKey?.isMinor;
-                        return (
-                          <button
-                            key={k}
-                            type="button"
-                            onClick={() => handleTargetKeySelect(k)}
-                            className={`px-2 py-1 rounded text-xs font-medium transition-colors ${isSelected ? 'bg-white text-[#0a0a0a]' : isDetected ? 'bg-white/15 text-white' : 'bg-white/5 text-white/40 hover:text-white/70'}`}
-                          >
-                            {k}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <div className="flex flex-wrap gap-1 mt-1">
-                      {minorKeys.map(k => {
-                        const root = k.replace('m', '');
-                        const isSelected = targetKey === root && !!detectedKey?.isMinor;
-                        const isDetected = detectedKey?.root === root && !!detectedKey?.isMinor;
-                        return (
-                          <button
-                            key={k}
-                            type="button"
-                            onClick={() => handleTargetKeySelect(root)}
-                            className={`px-2 py-1 rounded text-xs font-medium transition-colors ${isSelected ? 'bg-white text-[#0a0a0a]' : isDetected ? 'bg-white/15 text-white' : 'bg-white/5 text-white/40 hover:text-white/70'}`}
-                          >
-                            {k}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <p className="text-[10px] text-white/25 uppercase tracking-wider mb-2">
+                      Transpor para ({detectedKey.isMinor ? 'modo menor preservado' : 'modo maior preservado'})
+                    </p>
+                    {!detectedKey.isMinor ? (
+                      <div className="flex flex-wrap gap-1">
+                        {majorKeys.map(k => {
+                          const isSelected = targetKey !== '' && getChromaticIndex(targetKey) === getChromaticIndex(k);
+                          const isDetected = getChromaticIndex(detectedKey.root) === getChromaticIndex(k);
+                          return (
+                            <button
+                              key={k}
+                              type="button"
+                              onClick={() => handleTargetKeySelect(k)}
+                              className={`px-2 py-1 rounded text-xs font-medium transition-colors ${isSelected ? 'bg-white text-[#0a0a0a]' : isDetected ? 'bg-white/15 text-white' : 'bg-white/5 text-white/40 hover:text-white/70'}`}
+                            >
+                              {k}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1">
+                        {minorKeys.map(k => {
+                          const root = k.replace('m', '');
+                          const isSelected = targetKey !== '' && getChromaticIndex(targetKey) === getChromaticIndex(root);
+                          const isDetected = getChromaticIndex(detectedKey.root) === getChromaticIndex(root);
+                          return (
+                            <button
+                              key={k}
+                              type="button"
+                              onClick={() => handleTargetKeySelect(root)}
+                              className={`px-2 py-1 rounded text-xs font-medium transition-colors ${isSelected ? 'bg-white text-[#0a0a0a]' : isDetected ? 'bg-white/15 text-white' : 'bg-white/5 text-white/40 hover:text-white/70'}`}
+                            >
+                              {k}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2">
@@ -863,19 +1032,26 @@ export default function Home() {
             >
               <Plus className="w-3.5 h-3.5" /> Adicionar
             </button>
-            <button
-              type="button"
-              onClick={handleBulkGenerate}
-              disabled={bulkSongs.length === 0 || bulkLoading}
-              className="flex-1 py-2.5 bg-white text-[#0a0a0a] rounded-lg text-sm font-medium flex items-center justify-center gap-2 transition-opacity disabled:opacity-30 disabled:cursor-not-allowed hover:opacity-90"
-            >
-              {bulkLoading ? (
-                <><Loader2 className="w-4 h-4 animate-spin" /> Gerando...</>
-              ) : (
-                <><Download className="w-4 h-4" /> Gerar Cifras</>
-              )}
-            </button>
+            {bulkLoading ? (
+              <button
+                type="button"
+                onClick={handleCancelBulk}
+                className="flex-1 py-2.5 bg-white/10 border border-white/20 text-white rounded-lg text-sm font-medium flex items-center justify-center gap-2 hover:bg-white/15 transition-colors"
+              >
+                <Loader2 className="w-4 h-4 animate-spin" /> Cancelar
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleBulkGenerate}
+                disabled={bulkSongs.length === 0}
+                className="flex-1 py-2.5 bg-white text-[#0a0a0a] rounded-lg text-sm font-medium flex items-center justify-center gap-2 transition-opacity disabled:opacity-30 disabled:cursor-not-allowed hover:opacity-90"
+              >
+                <Download className="w-4 h-4" /> Gerar Cifras
+              </button>
+            )}
           </div>
+          <p className="text-[10px] text-white/25">Até 30 músicas (máximo 3 requisições simultâneas).</p>
 
           {bulkSongs.length > 0 && (
             <div className="border border-white/10 rounded-lg divide-y divide-white/5">
@@ -1056,7 +1232,7 @@ export default function Home() {
                 <span>{error}</span>
               </div>
               {directUrl && (
-                <div>
+                <div className="flex flex-wrap gap-2">
                   <a
                     href={directUrl}
                     target="_blank"
@@ -1065,6 +1241,13 @@ export default function Home() {
                   >
                     Abrir Cifra no CifraClub &rarr;
                   </a>
+                  <button
+                    type="button"
+                    onClick={handleSwitchToManualFallback}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-white/10 border border-white/15 text-white text-xs font-medium hover:bg-white/15 transition-colors"
+                  >
+                    <FileText className="w-3.5 h-3.5" /> Colar cifra manualmente
+                  </button>
                 </div>
               )}
             </motion.div>
@@ -1159,9 +1342,19 @@ export default function Home() {
                   <span className="text-[10px] text-white/20 w-4 text-right shrink-0">{idx + 1}</span>
                   <div className="flex-1 min-w-0">
                     <p className="text-xs truncate text-white/60">{song.filename}</p>
-                    {song.detectedLabel && <p className="text-[10px] text-white/25">Tom: {song.detectedLabel}</p>}
+                    {song.detectedLabel && <p className="text-[10px] text-white/25">Tom provável: {song.detectedLabel}</p>}
                   </div>
-                  {song.error && <span className="text-[10px] text-red-400/60">Erro</span>}
+                  {song.directUrl && (
+                    <a
+                      href={song.directUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[10px] text-amber-300 hover:underline shrink-0"
+                    >
+                      Abrir link
+                    </a>
+                  )}
+                  {song.error && <span className="text-[10px] text-red-400/60 shrink-0">Erro</span>}
                 </div>
               ))}
             </div>

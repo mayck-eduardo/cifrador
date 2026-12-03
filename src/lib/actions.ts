@@ -16,9 +16,9 @@ const TONIC_MATCH_WEIGHT = 3;
 const TONIC_PARTIAL_WEIGHT = 1.5;
 const DOMINANT_WEIGHT = 2;
 const SUBDOMINANT_WEIGHT = 1.5;
-const RELATIVE_WEIGHT = 0.8;
-const BVI_WEIGHT = 0.6;
-const VI_MINOR_WEIGHT = 0.5;
+const RELATIVE_WEIGHT = 1.2;
+const BVI_WEIGHT = 1.2;
+const VI_MINOR_WEIGHT = 1.1;
 const IN_SCALE_WEIGHT = 0.3;
 const OUT_OF_KEY_PENALTY = 0.8;
 const FIRST_CHORD_BONUS = 0.3;
@@ -88,146 +88,177 @@ function keyDegrees(keyRoot: string, isMinor: boolean, preferFlats?: boolean): s
     if (isMinor) {
         // Natural minor: i ii° III iv v VI VII
         const intervals = [0, 2, 3, 5, 7, 8, 10];
-        return intervals.map(iv => {
+        return intervals.map((iv, degIdx) => {
             const note = resolveEnharmonic((idx + iv) % 12, preferFlats ?? false);
-            const deg = scaleDegrees[iv];
-            if (iv === 0) return note + 'm (' + deg.toLowerCase() + ')';
-            if (iv === 2) return note + ' (' + deg + ')';
-            if (iv === 3) return note + 'm (iv)';
-            if (iv === 4) return note + 'm (v)';
-            if (iv === 5) return note + ' (' + deg + ')';
-            if (iv === 6) return note + ' (' + deg + ')';
+            const deg = scaleDegrees[degIdx];
+            if (degIdx === 0) return note + 'm (' + deg.toLowerCase() + ')';
+            if (degIdx === 1) return note + '° (' + deg.toLowerCase() + '°)';
+            if (degIdx === 2) return note + ' (' + deg + ')';
+            if (degIdx === 3) return note + 'm (iv)';
+            if (degIdx === 4) return note + 'm (v)';
+            if (degIdx === 5) return note + ' (' + deg + ')';
+            if (degIdx === 6) return note + ' (' + deg + ')';
             return note;
         });
     }
     // Major: I ii iii IV V vi vii°
     const intervals = [0, 2, 4, 5, 7, 9, 11];
-    return intervals.map(iv => {
+    return intervals.map((iv, degIdx) => {
         const note = resolveEnharmonic((idx + iv) % 12, preferFlats ?? false);
-        if (iv === 0) return note + ' (I)';
-        if (iv === 1) return note + 'm (ii)';
-        if (iv === 2) return note + 'm (iii)';
-        if (iv === 3) return note + ' (IV)';
-        if (iv === 4) return note + ' (V)';
-        if (iv === 5) return note + 'm (vi)';
-        if (iv === 6) return note + '° (vii°)';
+        if (degIdx === 0) return note + ' (I)';
+        if (degIdx === 1) return note + 'm (ii)';
+        if (degIdx === 2) return note + 'm (iii)';
+        if (degIdx === 3) return note + ' (IV)';
+        if (degIdx === 4) return note + ' (V)';
+        if (degIdx === 5) return note + 'm (vi)';
+        if (degIdx === 6) return note + '° (vii°)';
         return note;
     });
 }
 
+type ParsedChord = {
+    root: string;
+    quality: string;
+    isMinor: boolean;
+    bass?: string;
+};
+
+function parseChordToken(token: string): ParsedChord | null {
+    const m = token.trim().match(/^([A-G][#b]?)(.*?)(?:\/([A-G][#b]?))?$/);
+    if (!m) return null;
+    const root = m[1];
+    const quality = m[2] || '';
+    const bass = m[3];
+    // 'maj7' / 'M' / '7M' are major; 'm', 'm7', 'min', 'mMaj7' are minor
+    const isMinor = /^(?:min|m(?![aA][jJ]))/.test(quality);
+    return { root, quality, isMinor, bass };
+}
+
 function detectKeyFromChordTokens(tokens: string[], firstChord?: string, lastChord?: string): {
-    root: string; isMinor: boolean; confidence: number; candidates: { root: string; isMinor: boolean; score: number }[]
+    root: string; isMinor: boolean; confidence: number; isAmbiguous: boolean; candidates: { root: string; isMinor: boolean; score: number }[]
 } {
-    if (tokens.length === 0) return { root: 'C', isMinor: false, confidence: 0, candidates: [{ root: 'C', isMinor: false, score: 0 }] };
-
-    const rootFreq: Record<string, number> = {};
-    const rootMinorFreq: Record<string, number> = {};
-    let firstRoot = '';
-    let lastRoot = '';
-
-    for (let i = 0; i < tokens.length; i++) {
-        const t = tokens[i];
-        const m = t.match(/^([A-G][#b]?)(.*)$/);
-        if (!m) continue;
-        const root = m[1];
-        const quality = m[2] || '';
-        rootFreq[root] = (rootFreq[root] || 0) + 1;
-        if (quality.startsWith('m') && !quality.startsWith('M')) {
-            rootMinorFreq[root] = (rootMinorFreq[root] || 0) + 1;
-        }
-        // Also count bass note from slash chords (e.g., C/E → E is also present)
-        const bassMatch = t.match(/\/([A-G][#b]?)$/);
-        if (bassMatch) {
-            const bassRoot = bassMatch[1];
-            rootFreq[bassRoot] = (rootFreq[bassRoot] || 0) + 1;
-        }
-        if (i === 0) firstRoot = root;
-        lastRoot = root;
+    if (tokens.length === 0) {
+        return { root: 'C', isMinor: false, confidence: 0, isAmbiguous: true, candidates: [{ root: 'C', isMinor: false, score: 0 }] };
     }
 
-    firstRoot = firstChord || firstRoot;
-    lastRoot = lastChord || lastRoot;
+    const rootFreqByIdx: Record<number, number> = {};
+    const rootMinorFreqByIdx: Record<number, number> = {};
+    let firstParsed: ParsedChord | null = null;
+    let lastParsed: ParsedChord | null = null;
+
+    for (let i = 0; i < tokens.length; i++) {
+        const parsed = parseChordToken(tokens[i]);
+        if (!parsed) continue;
+        const rIdx = noteIndex(parsed.root);
+        if (rIdx === -1) continue;
+
+        rootFreqByIdx[rIdx] = (rootFreqByIdx[rIdx] || 0) + 1;
+        if (parsed.isMinor) {
+            rootMinorFreqByIdx[rIdx] = (rootMinorFreqByIdx[rIdx] || 0) + 1;
+        }
+        // Count bass note from slash chords (e.g. C/E) with lighter weight than root
+        if (parsed.bass) {
+            const bIdx = noteIndex(parsed.bass);
+            if (bIdx !== -1) {
+                rootFreqByIdx[bIdx] = (rootFreqByIdx[bIdx] || 0) + 0.5;
+            }
+        }
+        if (!firstParsed) firstParsed = parsed;
+        lastParsed = parsed;
+    }
+
+    const explicitFirst = firstChord ? parseChordToken(firstChord) : null;
+    const explicitLast = lastChord ? parseChordToken(lastChord) : null;
+    const effectiveFirst = explicitFirst || firstParsed;
+    const effectiveLast = explicitLast || lastParsed;
     const totalCount = tokens.length;
 
     // Score each possible key (12 major + 12 minor)
     type Candidate = { root: string; isMinor: boolean; score: number };
     const candidates: Candidate[] = [];
 
+    // Find strictly unique most frequent root index (avoid bias when chords appear equally often)
+    let maxFreq = 0;
+    let mostFrequentIdx = -1;
+    let maxFreqCount = 0;
+    for (const [idxStr, count] of Object.entries(rootFreqByIdx)) {
+        if (count > maxFreq) {
+            maxFreq = count;
+            mostFrequentIdx = Number(idxStr);
+            maxFreqCount = 1;
+        } else if (count === maxFreq) {
+            maxFreqCount++;
+        }
+    }
+    if (maxFreqCount !== 1) {
+        mostFrequentIdx = -1;
+    }
+
+    const parsedRoots: string[] = [];
+    for (const token of tokens) {
+        const p = parseChordToken(token);
+        if (p) parsedRoots.push(p.root);
+    }
+    const candidatePreferFlats = detectKeyPreference(parsedRoots);
+
     for (const isMinor of [false, true]) {
         for (let keyIdx = 0; keyIdx < 12; keyIdx++) {
-            const keyRoot = resolveEnharmonic(keyIdx, false);
-            // Scale intervals for the key
+            const keyRoot = resolveEnharmonic(keyIdx, candidatePreferFlats);
             const intervals = isMinor ? [0, 2, 3, 5, 7, 8, 10] : [0, 2, 4, 5, 7, 9, 11];
             const scaleNotes = intervals.map(iv => (keyIdx + iv) % 12);
 
             let score = 0;
-            // For each root in the song, check if it belongs to this key
-            for (const [root, count] of Object.entries(rootFreq)) {
-                const rootIdx = noteIndex(root);
-                if (rootIdx === -1) continue;
+            for (const [idxStr, count] of Object.entries(rootFreqByIdx)) {
+                const rootIdx = Number(idxStr);
                 const weight = count / totalCount;
 
                 if (rootIdx === keyIdx) {
-                    // Tonic match
-                    const isTonicMinor = (rootMinorFreq[root] || 0) > count / 2;
+                    const isTonicMinor = (rootMinorFreqByIdx[rootIdx] || 0) > count / 2;
                     if (isMinor === isTonicMinor) score += TONIC_MATCH_WEIGHT * weight;
                     else score += TONIC_PARTIAL_WEIGHT * weight;
                 } else if (rootIdx === (keyIdx + 7) % 12) {
-                    // Dominant (V) — very strong indicator
                     score += DOMINANT_WEIGHT * weight;
                 } else if (rootIdx === (keyIdx + 5) % 12) {
-                    // Subdominant (IV)
                     score += SUBDOMINANT_WEIGHT * weight;
                 } else if (rootIdx === (keyIdx + 3) % 12) {
-                    // Relative minor/major
                     score += RELATIVE_WEIGHT * weight;
                 } else if (isMinor && rootIdx === (keyIdx + 10) % 12) {
-                    // bVII in minor — common in rock/pop
                     score += BVI_WEIGHT * weight;
                 } else if (isMinor && rootIdx === (keyIdx + 8) % 12) {
-                    // VI in minor
                     score += VI_MINOR_WEIGHT * weight;
                 } else if (scaleNotes.includes(rootIdx)) {
                     score += IN_SCALE_WEIGHT * weight;
                 } else {
-                    score -= OUT_OF_KEY_PENALTY * weight; // Penalty for out-of-key roots
+                    score -= OUT_OF_KEY_PENALTY * weight;
                 }
             }
 
-            // Bonus for first chord matching tonic
-            if (firstRoot) {
-                const fIdx = noteIndex(firstRoot);
-                if (fIdx === keyIdx) score += FIRST_CHORD_BONUS;
-                else if (fIdx === (keyIdx + 7) % 12) score += FIRST_CHORD_DOMINANT_BONUS;
-            }
-            // Bonus for last chord matching tonic
-            if (lastRoot) {
-                const lIdx = noteIndex(lastRoot);
-                if (lIdx === keyIdx) score += LAST_CHORD_BONUS;
-            }
-
-            // Bonus: most frequent chord in the song is the tonic
-            let maxFreq = 0;
-            let mostFrequentRoot = '';
-            for (const [root, count] of Object.entries(rootFreq)) {
-                if (count > maxFreq) {
-                    maxFreq = count;
-                    mostFrequentRoot = root;
+            if (effectiveFirst) {
+                const fIdx = noteIndex(effectiveFirst.root);
+                if (fIdx === keyIdx) {
+                    score += effectiveFirst.isMinor === isMinor ? FIRST_CHORD_BONUS : FIRST_CHORD_BONUS * 0.4;
+                } else if (fIdx === (keyIdx + 7) % 12) {
+                    score += FIRST_CHORD_DOMINANT_BONUS;
                 }
             }
-            if (mostFrequentRoot) {
-                const mfIdx = noteIndex(mostFrequentRoot);
-                if (mfIdx === keyIdx) {
-                    score += MOST_FREQUENT_TONIC_BONUS;
+            if (effectiveLast) {
+                const lIdx = noteIndex(effectiveLast.root);
+                if (lIdx === keyIdx) {
+                    score += effectiveLast.isMinor === isMinor ? LAST_CHORD_BONUS : LAST_CHORD_BONUS * 0.4;
                 }
             }
 
-            // Bonus: tonic-dominant pair (I and V both present as major chords)
-            const hasTonic = rootFreq[resolveEnharmonic(keyIdx, false)] > 0;
-            const hasDominant = rootFreq[resolveEnharmonic((keyIdx + 7) % 12, false)] > 0;
-            const hasSubdominant = rootFreq[resolveEnharmonic((keyIdx + 5) % 12, false)] > 0;
-            if (hasTonic && hasDominant) score += TONIC_DOMINANT_PAIR_BONUS;
-            if (hasTonic && hasSubdominant) score += TONIC_SUBDOMINANT_PAIR_BONUS;
+            if (mostFrequentIdx === keyIdx) {
+                score += MOST_FREQUENT_TONIC_BONUS;
+            }
+
+            const hasTonic = (rootFreqByIdx[keyIdx] || 0) > 0;
+            const hasDominant = (rootFreqByIdx[(keyIdx + 7) % 12] || 0) > 0;
+            const hasSubdominant = (rootFreqByIdx[(keyIdx + 5) % 12] || 0) > 0;
+            const hasAeolianSeven = isMinor && (rootFreqByIdx[(keyIdx + 10) % 12] || 0) > 0;
+            const hasAeolianSix = isMinor && (rootFreqByIdx[(keyIdx + 8) % 12] || 0) > 0;
+            if (hasTonic && (hasDominant || hasAeolianSeven)) score += TONIC_DOMINANT_PAIR_BONUS;
+            if (hasTonic && (hasSubdominant || hasAeolianSix)) score += TONIC_SUBDOMINANT_PAIR_BONUS;
 
             candidates.push({ root: keyRoot, isMinor, score: Math.round(score * 100) / 100 });
         }
@@ -237,19 +268,24 @@ function detectKeyFromChordTokens(tokens: string[], firstChord?: string, lastCho
     const best = candidates[0];
     const runnerUp = candidates[1];
 
-    // Normalize confidence
     const maxPossible = Math.min(KEY_CONFIDENCE_MAX, TONIC_MATCH_WEIGHT + totalCount * KEY_CONFIDENCE_PER_CHORD);
     const rawConfidence = best.score / maxPossible;
-    const confidence = Math.min(1, Math.max(0.1, rawConfidence));
+    const boundedConfidence = Math.min(0.95, Math.max(0.1, rawConfidence));
 
-    // If top two are very close, lower confidence
     const gap = best.score - runnerUp.score;
-    const finalConfidence = gap < 0.3 ? confidence * 0.6 : confidence;
+    const bestIdx = noteIndex(best.root);
+    const runnerIdx = noteIndex(runnerUp.root);
+    const isRelativePair = best.isMinor !== runnerUp.isMinor && (
+        best.isMinor ? (bestIdx + 3) % 12 === runnerIdx : (runnerIdx + 3) % 12 === bestIdx
+    );
+    const isAmbiguous = gap < 0.6 || (isRelativePair && gap < 1.1);
+    const finalConfidence = isAmbiguous ? Math.min(0.72, boundedConfidence * 0.7) : boundedConfidence;
 
     return {
         root: best.root,
         isMinor: best.isMinor,
         confidence: Math.round(finalConfidence * 100) / 100,
+        isAmbiguous,
         candidates: candidates.slice(0, 5)
     };
 }
@@ -358,6 +394,8 @@ export type MusicQueryOptions = {
     detectOnly?: boolean;
     targetKey?: string;
     targetIsMinor?: boolean;
+    sourceKey?: string;
+    sourceIsMinor?: boolean;
 };
 
 export type RunData = { text: string; color: string; bold: boolean; isHighlight?: boolean; isChord?: boolean };
@@ -373,6 +411,7 @@ type BulkSongResult = {
     songName: string;
     artistName: string;
     error?: string;
+    directUrl?: string;
 };
 
 export type BulkMusicQueryResult = {
@@ -386,6 +425,67 @@ export type BulkMusicQueryResult = {
 };
 
 type SolrDoc = { tipo: string; dns?: string; url?: string; txt?: string; art?: string };
+
+const BULK_CONCURRENCY = 3;
+const ALLOWED_YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be']);
+const ALLOWED_CIFRA_HOSTS = new Set(['cifraclub.com.br', 'www.cifraclub.com.br', 'm.cifraclub.com.br', 'cifras.com.br', 'www.cifras.com.br']);
+const ALLOWED_SOLR_HOSTS = new Set(['solr.sscdn.co']);
+const ALLOWED_GOOGLE_HOSTS = new Set(['www.google.com', 'google.com']);
+
+type AllowedUrlKind = 'youtube' | 'cifra' | 'solr' | 'google';
+
+function getAllowedHostSet(kind: AllowedUrlKind): Set<string> {
+  if (kind === 'youtube') return ALLOWED_YOUTUBE_HOSTS;
+  if (kind === 'cifra') return ALLOWED_CIFRA_HOSTS;
+  if (kind === 'solr') return ALLOWED_SOLR_HOSTS;
+  return ALLOWED_GOOGLE_HOSTS;
+}
+
+function validateAllowedUrl(rawUrl: string, kind: AllowedUrlKind): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.username || parsed.password || parsed.port) return null;
+
+    const host = parsed.hostname.toLowerCase();
+    if (!getAllowedHostSet(kind).has(host)) return null;
+
+    if (kind === 'youtube') {
+      if (host === 'youtu.be') {
+        const videoId = parsed.pathname.replace(/^\/+|\/+$/g, '');
+        if (!/^[A-Za-z0-9_-]{6,32}$/.test(videoId)) return null;
+        return `https://youtu.be/${videoId}`;
+      }
+      if (parsed.pathname === '/watch') {
+        const v = parsed.searchParams.get('v') || '';
+        if (!/^[A-Za-z0-9_-]{6,32}$/.test(v)) return null;
+        return `https://www.youtube.com/watch?v=${encodeURIComponent(v)}`;
+      }
+      const shortMatch = parsed.pathname.match(/^\/(shorts|live|embed)\/([A-Za-z0-9_-]{6,32})\/?$/);
+      if (!shortMatch) return null;
+      return `https://www.youtube.com/${shortMatch[1]}/${shortMatch[2]}`;
+    }
+
+    if (kind === 'cifra') {
+      const lowerPath = parsed.pathname.toLowerCase();
+      if (lowerPath.startsWith('/search') || lowerPath.startsWith('/letra/') || lowerPath.startsWith('/academy/')) {
+        return null;
+      }
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (segments.length < 2) return null;
+      const canonicalHost = host === 'cifraclub.com.br' ? 'www.cifraclub.com.br'
+                          : host === 'cifras.com.br' ? 'www.cifras.com.br'
+                          : host;
+      const cleanPath = '/' + segments.map(s => encodeURIComponent(decodeURIComponent(s))).join('/');
+      const trailing = lowerPath.endsWith('.html') ? '' : '/';
+      return `https://${canonicalHost}${cleanPath}${trailing}`;
+    }
+
+    return `https://${host}${parsed.pathname}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
 
 async function fetchWithTimeout(url: string, options: RequestInit = {}, timeout = 25000) {
   console.log(`[Cifrador] Fetching: ${url} (timeout: ${timeout}ms)`);
@@ -401,7 +501,38 @@ async function fetchWithTimeout(url: string, options: RequestInit = {}, timeout 
   } catch (err) {
     clearTimeout(id);
     throw err;
-  };
+  }
+}
+
+async function fetchAllowedUrl(initialUrl: string, kind: AllowedUrlKind, options: RequestInit = {}, timeout = 25000) {
+  let currentUrl = validateAllowedUrl(initialUrl, kind);
+  if (!currentUrl) {
+    throw new Error('URL não permitida para busca externa.');
+  }
+
+  // Preserve safe CifraClub query/fragment only when explicitly constructed by us
+  if (kind === 'cifra' && initialUrl.includes('tabs=false')) {
+    currentUrl = `${currentUrl}?tabs=false#tabs=false`;
+  }
+
+  for (let hop = 0; hop <= 3; hop++) {
+    const res = await fetchWithTimeout(currentUrl, { ...options, redirect: 'manual' }, timeout);
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        throw new Error('Redirecionamento inválido sem destino.');
+      }
+      const resolved = new URL(location, currentUrl).toString();
+      const validatedNext = validateAllowedUrl(resolved, kind);
+      if (!validatedNext) {
+        throw new Error('Redirecionamento bloqueado por política de domínio permitido.');
+      }
+      currentUrl = validatedNext;
+      continue;
+    }
+    return res;
+  }
+  throw new Error('Muitos redirecionamentos ao acessar a URL.');
 }
 
 function isTabLine(line: string) {
@@ -436,6 +567,7 @@ export type ProcessMusicQueryResult = {
     detectedIsMinor: boolean;
     detectedLabel: string;
     confidence: number;
+    isAmbiguous: boolean;
     degrees: string[];
     candidates: { root: string; isMinor: boolean; score: number }[];
     originalCapo: number;
@@ -451,6 +583,8 @@ export type ProcessMusicQueryResult = {
     success: false;
     error: string;
     directUrl?: string;
+    songName?: string;
+    artistName?: string;
 } | {
     success: true;
     detectOnly: true;
@@ -458,6 +592,7 @@ export type ProcessMusicQueryResult = {
     detectedIsMinor: boolean;
     detectedLabel: string;
     confidence: number;
+    isAmbiguous: boolean;
     degrees: string[];
     candidates: { root: string; isMinor: boolean; score: number }[];
     filename: string;
@@ -483,7 +618,9 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
       capoPosition: options?.capoPosition || 0,
       enharmonicPreference: options?.enharmonicPreference || 'auto',
       targetKey: options?.targetKey || '',
-      targetIsMinor: options?.targetIsMinor || false,
+      targetIsMinor: options?.targetIsMinor,
+      sourceKey: options?.sourceKey || '',
+      sourceIsMinor: options?.sourceIsMinor,
       colors: {
          title: (options?.colors?.title || '#2B6CB0').replace('#', ''),
          lyrics: (options?.colors?.lyrics || '#000000').replace('#', ''),
@@ -515,15 +652,25 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
     }
     console.log(`[Cifrador] Iniciando processamento para: "${searchTerm}"`);
 
-    if (searchTerm.includes('youtube.com/') || searchTerm.includes('youtu.be/')) {
-      console.log(`[Cifrador] Detectado link do YouTube, buscando título...`);
-      const ytRes = await fetchWithTimeout(searchTerm, { 
-        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' } 
+    const looksLikeHttpUrl = /^https?:\/\//i.test(searchTerm);
+    const validatedYoutubeUrl = looksLikeHttpUrl ? validateAllowedUrl(searchTerm, 'youtube') : null;
+    const validatedDirectCifraUrl = looksLikeHttpUrl ? validateAllowedUrl(searchTerm, 'cifra') : null;
+
+    if (looksLikeHttpUrl && !validatedYoutubeUrl && !validatedDirectCifraUrl) {
+        return {
+            success: false,
+            error: 'Link inválido ou domínio não permitido. Use um link oficial do YouTube, CifraClub ou Cifras, ou pesquise pelo nome da música.'
+        };
+    }
+
+    if (validatedYoutubeUrl) {
+      console.log(`[Cifrador] Detectado link do YouTube validado, buscando título...`);
+      const ytRes = await fetchAllowedUrl(validatedYoutubeUrl, 'youtube', {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' }
       });
       if (!ytRes.ok) throw new Error('Não foi possível acessar o YouTube.');
       const html = await ytRes.text();
       const $ = cheerio.load(html);
-      // Try og:title first (more reliable), then <title>, then fallback
       const ogTitle = $('meta[property="og:title"]').attr('content') || '';
       const pageTitle = $('title').text() || '';
       const rawTitle = ogTitle || pageTitle;
@@ -543,18 +690,20 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
     };
 
     let cifraUrl = '';
+    let matchedSongName = '';
+    let matchedArtistName = '';
 
-    // Direct CifraClub link support
-    if (searchTerm.startsWith('http') && (searchTerm.includes('cifraclub.com.br/') || searchTerm.includes('cifras.com.br/'))) {
-        cifraUrl = searchTerm;
-        console.log(`[Cifrador] Usando link direto: ${cifraUrl}`);
+    // Direct CifraClub link support (strictly validated)
+    if (validatedDirectCifraUrl) {
+        cifraUrl = validatedDirectCifraUrl;
+        console.log(`[Cifrador] Usando link direto validado: ${cifraUrl}`);
     } else {
-        // Busca usando a API Solr do CifraClub (funciona em ambientes serverless sem bloqueio)
+        // Busca usando a API Solr do CifraClub
         console.log(`[Cifrador] Buscando cifra via API CifraClub para: ${searchTerm}`);
         
         try {
             const solrUrl = `https://solr.sscdn.co/cc/c7/?q=${encodeURIComponent(searchTerm)}&rows=15`;
-            const solrRes = await fetchWithTimeout(solrUrl, { 
+            const solrRes = await fetchAllowedUrl(solrUrl, 'solr', {
                 headers: { 
                     'Accept': 'application/json',
                     'Origin': 'https://www.cifraclub.com.br',
@@ -566,28 +715,35 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
                 const solrData = await solrRes.json();
                 const docs = solrData?.response?.docs || [];
                 
-                // Procura o primeiro resultado do tipo "2" (música) que tenha url
                 const songResult = docs.find((doc: SolrDoc) => doc.tipo === '2' && doc.dns && doc.url);
                 
                 if (songResult) {
-                    cifraUrl = `https://www.cifraclub.com.br/${songResult.dns}/${songResult.url}/`;
-                    console.log(`[Cifrador] Encontrado via API Solr: ${songResult.txt} - ${songResult.art} => ${cifraUrl}`);
+                    const candidateUrl = validateAllowedUrl(`https://www.cifraclub.com.br/${songResult.dns}/${songResult.url}/`, 'cifra');
+                    if (candidateUrl) {
+                        cifraUrl = candidateUrl;
+                        matchedSongName = songResult.txt || '';
+                        matchedArtistName = songResult.art || '';
+                        console.log(`[Cifrador] Encontrado via API Solr: ${songResult.txt} - ${songResult.art} => ${cifraUrl}`);
+                    }
                 } else {
-                    // Se não encontrou música direta, tenta com resultado de artista
                     const artistResult = docs.find((doc: SolrDoc) => doc.tipo === '1' && doc.dns);
                     if (artistResult) {
                         console.log(`[Cifrador] Artista encontrado: ${artistResult.txt}. Buscando música no perfil...`);
-                        // Tenta buscar novamente com query mais específica
-                        const retryQuery = searchTerm.replace(new RegExp(artistResult.txt, 'gi'), '').trim();
+                        const retryQuery = searchTerm.replace(new RegExp((artistResult.txt || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '').trim();
                         if (retryQuery) {
                             const retryUrl = `https://solr.sscdn.co/cc/c7/?q=${encodeURIComponent(retryQuery + ' ' + artistResult.txt)}&rows=10`;
-                            const retryRes = await fetchWithTimeout(retryUrl, { headers: { 'Accept': 'application/json' } }, 10000);
+                            const retryRes = await fetchAllowedUrl(retryUrl, 'solr', { headers: { 'Accept': 'application/json' } }, 10000);
                             if (retryRes.ok) {
                                 const retryData = await retryRes.json();
                                 const retrySong = retryData?.response?.docs?.find((doc: SolrDoc) => doc.tipo === '2' && doc.dns && doc.url);
                                 if (retrySong) {
-                                    cifraUrl = `https://www.cifraclub.com.br/${retrySong.dns}/${retrySong.url}/`;
-                                    console.log(`[Cifrador] Encontrado na retry: ${retrySong.txt} => ${cifraUrl}`);
+                                    const candidateRetryUrl = validateAllowedUrl(`https://www.cifraclub.com.br/${retrySong.dns}/${retrySong.url}/`, 'cifra');
+                                    if (candidateRetryUrl) {
+                                        cifraUrl = candidateRetryUrl;
+                                        matchedSongName = retrySong.txt || '';
+                                        matchedArtistName = retrySong.art || '';
+                                        console.log(`[Cifrador] Encontrado na retry: ${retrySong.txt} => ${cifraUrl}`);
+                                    }
                                 }
                             }
                         }
@@ -601,12 +757,12 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
             console.log(`[Cifrador] Erro na API Solr: ${msg}. Tentando fallback...`);
         }
 
-        // Fallback: busca via Google (mais resiliente que DuckDuckGo/Bing em serverless)
+        // Fallback: busca via Google
         if (!cifraUrl) {
             console.log(`[Cifrador] Tentando fallback via Google...`);
             try {
                 const googleUrl = 'https://www.google.com/search?q=' + encodeURIComponent(`${searchTerm} cifra site:cifraclub.com.br`);
-                const googleRes = await fetchWithTimeout(googleUrl, { headers: commonHeaders }, 15000);
+                const googleRes = await fetchAllowedUrl(googleUrl, 'google', { headers: commonHeaders }, 15000);
                 
                 if (googleRes.ok) {
                     const googleHtml = await googleRes.text();
@@ -614,20 +770,14 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
                     
                     $google('a').each((_, el) => {
                         let href = $google(el).attr('href') || '';
-                        // Google wraps links in /url?q=...
                         if (href.includes('/url?q=')) {
                             const urlParams = new URLSearchParams(href.split('?')[1]);
                             href = decodeURIComponent(urlParams.get('q') || '');
                         }
-                        if (href.includes('cifraclub.com.br/') && !href.includes('/search') && !href.includes('/letra/') && !href.includes('/academy/')) {
-                            try {
-                                const urlObj = new URL(href);
-                                const paths = urlObj.pathname.split('/').filter(Boolean);
-                                if (paths.length >= 2) {
-                                    cifraUrl = urlObj.origin + urlObj.pathname;
-                                    return false;
-                                }
-                            } catch { /* ignore invalid URLs */ }
+                        const validatedGoogleCifra = validateAllowedUrl(href, 'cifra');
+                        if (validatedGoogleCifra) {
+                            cifraUrl = validatedGoogleCifra;
+                            return false;
                         }
                     });
                 }
@@ -640,21 +790,17 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
 
     if (!cifraUrl) throw new Error(`Não foi possível encontrar a cifra para: ${searchTerm}. Tente um nome mais específico (ex: "Lugar Secreto Gabriela Rocha").`);
     
-    // Remove qualquer fragmento ou query param anterior antes de remontar
-    let cleanUrl = cifraUrl.split('#')[0].split('?')[0];
-    if (cleanUrl.endsWith('/')) {
-        // ok
-    } else if (!cleanUrl.endsWith('.html')) {
-        cleanUrl += '/';
+    let cleanUrl = validateAllowedUrl(cifraUrl, 'cifra') || '';
+    if (!cleanUrl) {
+        return { success: false, error: 'URL da cifra inválida ou não permitida.' };
     }
 
-    // A lógica solicitada: usar o link que remove as tabs (#tabs=false)
     if (opts.simplified && !cleanUrl.includes('simplificada.html')) {
         cleanUrl = cleanUrl.replace(/\/$/, '') + '/simplificada.html';
     }
 
     const finalUrl = opts.removeTabs 
-        ? (cleanUrl.includes('?') ? `${cleanUrl}&tabs=false#tabs=false` : `${cleanUrl}?tabs=false#tabs=false`)
+        ? `${cleanUrl}?tabs=false#tabs=false`
         : cleanUrl;
 
     console.log(`[Cifrador] URL final processada: ${finalUrl}`);
@@ -664,7 +810,7 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
     const startTime = Date.now();
     let cifraRes;
     try {
-        cifraRes = await fetchWithTimeout(finalUrl, { 
+        cifraRes = await fetchAllowedUrl(finalUrl, 'cifra', { 
           headers: { ...commonHeaders } 
         });
         const duration = Date.now() - startTime;
@@ -675,8 +821,10 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
         if (cifraRes.status === 403) {
             return {
                 success: false,
-                error: 'A fonte não autorizou a recuperação automática (403 Forbidden). Você pode acessar a cifra diretamente no CifraClub.',
-                directUrl: finalUrl
+                error: 'O CifraClub não autorizou a recuperação automática pelo servidor (403 Forbidden). Abra a cifra no link abaixo, copie o texto e cole na aba Colar Cifra.',
+                directUrl: finalUrl,
+                songName: matchedSongName || undefined,
+                artistName: matchedArtistName || undefined,
             };
         }
         if (!cifraRes.ok) {
@@ -821,6 +969,7 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
     const shapeRoot = keyResult.root;
     const shapeIsMinor = keyResult.isMinor;
     const detectedConfidence = keyResult.confidence;
+    const detectedIsAmbiguous = keyResult.isAmbiguous;
     const shapeLabel = shapeRoot + (shapeIsMinor ? 'm' : '');
     const keyCandidates = keyResult.candidates;
 
@@ -832,24 +981,42 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
     const detectedRoot = realIdx !== -1 ? resolveEnharmonic(realIdx, detectKeyPreference(chordRoots)) : shapeRoot;
     const detectedIsMinor = shapeIsMinor;
     const detectedLabel = detectedRoot + (detectedIsMinor ? 'm' : '');
+
+    const effectiveSourceRoot = opts.sourceKey && noteIndex(opts.sourceKey) !== -1 ? opts.sourceKey : detectedRoot;
+    const effectiveSourceIsMinor = opts.sourceIsMinor !== undefined ? opts.sourceIsMinor : detectedIsMinor;
+
+    // Auto-set transpose when target key is provided (mode-preserving)
+    if (opts.targetKey) {
+        if (opts.targetIsMinor !== undefined && opts.targetIsMinor !== effectiveSourceIsMinor) {
+            return {
+                success: false,
+                error: 'A transposição preserva o modo da cifra (maior ou menor). Escolha um tom de destino do mesmo modo.'
+            };
+        }
+        const targetIdx = noteIndex(opts.targetKey);
+        const sourceIdx = noteIndex(effectiveSourceRoot);
+        if (targetIdx !== -1 && sourceIdx !== -1) {
+            const autoTranspose = (targetIdx - sourceIdx + 12) % 12;
+            opts.transposeBy = autoTranspose;
+            transposeByVal = autoTranspose;
+        }
+    }
+
+    const effectiveSteps = opts.transposeBy - opts.capoPosition + originalCapoAdjust;
+    const destIdx = noteIndex(effectiveSourceRoot) !== -1
+        ? ((noteIndex(effectiveSourceRoot) + effectiveSteps) % 12 + 12) % 12
+        : -1;
+    const destMajorEquivIdx = destIdx === -1 ? -1 : (effectiveSourceIsMinor ? (destIdx + 3) % 12 : destIdx);
     const preferFlats = opts.enharmonicPreference === 'flat' ? true
                       : opts.enharmonicPreference === 'sharp' ? false
+                      : opts.targetKey?.includes('b') ? true
+                      : opts.targetKey?.includes('#') ? false
+                      : effectiveSteps !== 0 && destMajorEquivIdx !== -1 ? flatKeys.has(destMajorEquivIdx)
                       : detectKeyPreference(chordRoots);
 
     const detectedDegrees = keyDegrees(detectedRoot, detectedIsMinor, preferFlats);
 
     console.log(`[Cifrador] Shape key: ${shapeLabel}${originalCapo > 0 ? ` | Real key: ${detectedLabel} (capo ${originalCapo})` : ''}`);
-
-    // Auto-set transpose when target key is provided
-    if (opts.targetKey) {
-        const targetIdx = noteIndex(opts.targetKey);
-        const detectedIdx = noteIndex(detectedRoot);
-        if (targetIdx !== -1 && detectedIdx !== -1) {
-            const autoTranspose = (targetIdx - detectedIdx + 12) % 12;
-            opts.transposeBy = autoTranspose;
-            transposeByVal = autoTranspose;
-        }
-    }
 
     // If detectOnly, return key info without generating files
     if (detectOnly) {
@@ -862,6 +1029,7 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
             detectedIsMinor,
             detectedLabel,
             confidence: detectedConfidence,
+            isAmbiguous: detectedIsAmbiguous,
             degrees: detectedDegrees,
             candidates: keyCandidates,
             filename: `${artistName} - ${songName}`,
@@ -874,8 +1042,6 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
     }
 
     // --- CAPO + TRANSPOSE ---
-    // originalCapo already defines originalCapoAdjust at line ~687
-    const effectiveSteps = opts.transposeBy - opts.capoPosition + originalCapoAdjust;
 
     // --- PROCESS LINES ---
     let maxLineLength = 0;
@@ -1114,6 +1280,7 @@ export async function processMusicQuery(query: string, options?: MusicQueryOptio
       detectedIsMinor,
       detectedLabel,
       confidence: detectedConfidence,
+      isAmbiguous: detectedIsAmbiguous,
       degrees: detectedDegrees,
       candidates: keyCandidates,
       originalCapo,
@@ -1158,8 +1325,17 @@ export async function processBulkMusicQuery(
     formats: [],
   };
 
-  const results = await Promise.all(
-    queries.map((q) => processMusicQuery(q, bulkOptions))
+  const results: ProcessMusicQueryResult[] = new Array(queries.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(BULK_CONCURRENCY, queries.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const currentIndex = nextIndex++;
+        if (currentIndex >= queries.length) break;
+        results[currentIndex] = await processMusicQuery(queries[currentIndex], bulkOptions);
+      }
+    })
   );
 
   const songs: BulkSongResult[] = [];
@@ -1179,6 +1355,7 @@ export async function processBulkMusicQuery(
       });
     } else {
       const error = !res.success ? res.error : 'Dados intermediários não disponíveis.';
+      const directUrl = !res.success && 'directUrl' in res ? res.directUrl : undefined;
       songs.push({
         filename: queries[i],
         previewText: '',
@@ -1190,12 +1367,20 @@ export async function processBulkMusicQuery(
         songName: queries[i],
         artistName: '',
         error,
+        directUrl,
       });
     }
   }
 
   const successfulSongs = songs.filter((s) => !s.error);
   if (successfulSongs.length === 0) {
+    const blockedCount = songs.filter((s) => s.directUrl).length;
+    if (blockedCount > 0) {
+      return {
+        success: false,
+        error: 'O CifraClub não autorizou a recuperação automática pelo servidor (403 Forbidden). Use a aba Colar Cifra para processar manualmente.',
+      };
+    }
     return { success: false, error: 'Nenhuma cifra foi encontrada. Verifique os nomes das músicas.' };
   }
 
@@ -1443,7 +1628,9 @@ export async function processManualMusicQuery(
       capoPosition: options?.capoPosition || 0,
       enharmonicPreference: options?.enharmonicPreference || 'auto',
       targetKey: options?.targetKey || '',
-      targetIsMinor: options?.targetIsMinor || false,
+      targetIsMinor: options?.targetIsMinor,
+      sourceKey: options?.sourceKey || '',
+      sourceIsMinor: options?.sourceIsMinor,
       colors: {
          title: (options?.colors?.title || '#2B6CB0').replace('#', ''),
          lyrics: (options?.colors?.lyrics || '#000000').replace('#', ''),
@@ -1530,6 +1717,7 @@ export async function processManualMusicQuery(
     const shapeRoot = keyResult.root;
     const shapeIsMinor = keyResult.isMinor;
     const detectedConfidence = keyResult.confidence;
+    const detectedIsAmbiguous = keyResult.isAmbiguous;
     const shapeLabel = shapeRoot + (shapeIsMinor ? 'm' : '');
     const keyCandidates = keyResult.candidates;
 
@@ -1540,21 +1728,39 @@ export async function processManualMusicQuery(
     const detectedRoot = realIdx !== -1 ? resolveEnharmonic(realIdx, detectKeyPreference(chordRoots)) : shapeRoot;
     const detectedIsMinor = shapeIsMinor;
     const detectedLabel = detectedRoot + (detectedIsMinor ? 'm' : '');
-    const preferFlats = opts.enharmonicPreference === 'flat' ? true
-                      : opts.enharmonicPreference === 'sharp' ? false
-                      : detectKeyPreference(chordRoots);
 
-    const detectedDegrees = keyDegrees(detectedRoot, detectedIsMinor, preferFlats);
+    const effectiveSourceRoot = opts.sourceKey && noteIndex(opts.sourceKey) !== -1 ? opts.sourceKey : detectedRoot;
+    const effectiveSourceIsMinor = opts.sourceIsMinor !== undefined ? opts.sourceIsMinor : detectedIsMinor;
 
     if (opts.targetKey) {
+        if (opts.targetIsMinor !== undefined && opts.targetIsMinor !== effectiveSourceIsMinor) {
+            return {
+                success: false,
+                error: 'A transposição preserva o modo da cifra (maior ou menor). Escolha um tom de destino do mesmo modo.'
+            };
+        }
         const targetIdx = noteIndex(opts.targetKey);
-        const detectedIdx = noteIndex(detectedRoot);
-        if (targetIdx !== -1 && detectedIdx !== -1) {
-            const autoTranspose = (targetIdx - detectedIdx + 12) % 12;
+        const sourceIdx = noteIndex(effectiveSourceRoot);
+        if (targetIdx !== -1 && sourceIdx !== -1) {
+            const autoTranspose = (targetIdx - sourceIdx + 12) % 12;
             opts.transposeBy = autoTranspose;
             transposeByVal = autoTranspose;
         }
     }
+
+    const effectiveSteps = opts.transposeBy - opts.capoPosition + originalCapoAdjust;
+    const destIdx = noteIndex(effectiveSourceRoot) !== -1
+        ? ((noteIndex(effectiveSourceRoot) + effectiveSteps) % 12 + 12) % 12
+        : -1;
+    const destMajorEquivIdx = destIdx === -1 ? -1 : (effectiveSourceIsMinor ? (destIdx + 3) % 12 : destIdx);
+    const preferFlats = opts.enharmonicPreference === 'flat' ? true
+                      : opts.enharmonicPreference === 'sharp' ? false
+                      : opts.targetKey?.includes('b') ? true
+                      : opts.targetKey?.includes('#') ? false
+                      : effectiveSteps !== 0 && destMajorEquivIdx !== -1 ? flatKeys.has(destMajorEquivIdx)
+                      : detectKeyPreference(chordRoots);
+
+    const detectedDegrees = keyDegrees(detectedRoot, detectedIsMinor, preferFlats);
 
     if (detectOnly) {
         return {
@@ -1564,6 +1770,7 @@ export async function processManualMusicQuery(
             detectedIsMinor,
             detectedLabel,
             confidence: detectedConfidence,
+            isAmbiguous: detectedIsAmbiguous,
             degrees: detectedDegrees,
             candidates: keyCandidates,
             filename: `${artistName} - ${songName}`,
@@ -1574,8 +1781,6 @@ export async function processManualMusicQuery(
             shapeLabel,
         };
     }
-
-    const effectiveSteps = opts.transposeBy - opts.capoPosition + originalCapoAdjust;
 
     let maxLineLength = 0;
     const processedLines = rawLines.map(line => {
@@ -1792,6 +1997,7 @@ export async function processManualMusicQuery(
       detectedIsMinor,
       detectedLabel,
       confidence: detectedConfidence,
+      isAmbiguous: detectedIsAmbiguous,
       degrees: detectedDegrees,
       candidates: keyCandidates,
       originalCapo,
